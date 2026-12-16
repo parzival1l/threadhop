@@ -1,0 +1,11 @@
+{
+  "id": "prt_ba722542c001ei0k8UGwaiiOCA",
+  "sessionID": "ses_458ddb97fffeHo44OiISqoKMEG",
+  "messageID": "msg_ba7224e50001GqWw8ckoo2uCeK",
+  "type": "reasoning",
+  "text": "The lint script runs eslint with --max-warnings 0. Run it locally to see what CI sees.",
+  "time": {
+    "start": 1768035603500,
+    "end": 1768035603900
+  }
+}

@@ -3,10 +3,10 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "ThreadHop's TypeScript foundation",
+  "description": "ThreadHop: a local history index and MCP server for coding-agent sessions",
   "license": "MIT",
   "engines": {
-    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
+    "node": "^22.13.0 || ^24.0.0 || >=26.0.0"
   },
   "scripts": {
     "build": "tsc --project tsconfig.build.json",
@@ -17,6 +17,7 @@
     "check": "npm run typecheck && npm test"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "effect": "3.22.2"
   },
   "devDependencies": {

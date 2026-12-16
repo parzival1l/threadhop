@@ -27,5 +27,17 @@ The repository is transitioning from Python to TypeScript incrementally.
 - CI and publishing are disabled; workflows are parked in `.github/workflows-disabled/`. Do not re-enable them without an explicit request. Python tests live in `legacy/tests/`.
 - Do not alter real transcript files or the user's application database in
   tests. Use small sanitized fixtures and temporary paths.
-- Preserve the user's agreed scope: main-agent peek/bookmarks, turns counted
-  from human prompt through last assistant response, and no Pi support yet.
+- Preserve the user's agreed scope: turns counted from human prompt through
+  last assistant response. Pi was added to the source scope with the history
+  MCP server; Cursor and T3 Code are not implemented yet.
+- History architecture: `src/sources/` has one read-only adapter per agent,
+  each producing `NormalizedSession` values (`src/history/model.ts`).
+  `src/index/` stores them in SQLite with FTS5 (`history.db` under
+  `THREADHOP_HOME`, default `~/.config/threadhop`, separate from the legacy
+  `sessions.db`). `src/api/contract.ts` is the single contract: Effect
+  schemas per operation, from which MCP tool schemas and the OpenAPI document
+  are generated. `src/api/service.ts` implements each operation once.
+  `src/daemon.ts` serves it on 127.0.0.1 with a bearer token in
+  `daemon.json`; the CLI, `src/mcp.ts`, and any UI are thin clients through
+  `src/client.ts`. Keep enum-like SQL columns built from the model's constants.
+- No LLM calls anywhere in the history path; reads are budgeted instead.

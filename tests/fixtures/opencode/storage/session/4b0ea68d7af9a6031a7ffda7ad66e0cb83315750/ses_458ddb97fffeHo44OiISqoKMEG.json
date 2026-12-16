@@ -1,0 +1,17 @@
+{
+  "id": "ses_458ddb97fffeHo44OiISqoKMEG",
+  "slug": "brave-otter",
+  "version": "1.1.65",
+  "projectID": "4b0ea68d7af9a6031a7ffda7ad66e0cb83315750",
+  "directory": "/Users/dev/code/acme-api",
+  "title": "Why does the lint step fail in CI?",
+  "time": {
+    "created": 1768035600000,
+    "updated": 1768035609500
+  },
+  "summary": {
+    "additions": 0,
+    "deletions": 0,
+    "files": 0
+  }
+}

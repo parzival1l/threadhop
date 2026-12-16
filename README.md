@@ -98,6 +98,47 @@ reconstruct conversation branches. Leading assistant-only output is skipped
 with a diagnostic because it has no human prompt to start a turn. Use a main
 session transcript, not a subagent transcript or another provider's export.
 
-Claude, Codex, OpenCode, and Cursor remain the intended source scope. Only Claude
-is implemented in this CLI so far. Pi, the new UI, a persistent server, and a
-plugin framework are deferred.
+`peek` reads one Claude file directly. The history index below covers every
+supported agent.
+
+## History index and MCP server
+
+ThreadHop indexes the transcripts that Claude Code, Codex, OpenCode, and Pi
+already keep on disk, including sessions started in a plain terminal, and
+serves them to any agent over MCP. Nothing calls an LLM: reads are budgeted
+instead of summarized.
+
+```bash
+npm run build
+node dist/cli.js sessions                 # newest sessions from every agent
+node dist/cli.js search "retry strategy"  # full-text search; hits carry message refs
+node dist/cli.js read codex:0199a1b2      # original request + latest exchanges in a budget
+node dist/cli.js lineage <session>        # parents, subagents, and forks
+node dist/cli.js bookmark <ref> --note "why it matters"
+node dist/cli.js mcp                      # MCP server on stdio
+```
+
+Register the MCP server in a client, for example Claude Code:
+
+```bash
+claude mcp add threadhop -- node /path/to/threadhop/dist/cli.js mcp
+```
+
+Every command talks to a background daemon that the first command starts. It
+owns `~/.config/threadhop/history.db` (override with `THREADHOP_HOME`), rescans
+sources every 5 seconds, and listens on 127.0.0.1 with a bearer token stored in
+`daemon.json`. A UI can use the same API: `POST /v1/<operation>` with JSON,
+`GET /v1/openapi.json` for the contract, and `GET /v1/events` for
+`sessions_changed` notifications.
+
+Where each agent's history is read from (all read-only):
+
+| Agent | Location | Override |
+| --- | --- | --- |
+| Claude Code | `~/.claude/projects/**.jsonl`, including subagent files | `CLAUDE_CONFIG_DIR` |
+| Codex | `~/.codex/sessions/` and `archived_sessions/`, legacy and paginated rollouts; names from `session_index.jsonl` | `CODEX_HOME` |
+| OpenCode | `~/.local/share/opencode/opencode.db` (v2 and v1 tables) and the older `storage/` JSON files | `XDG_DATA_HOME`, `OPENCODE_DB` |
+| Pi | `~/.pi/agent/sessions/`, current branch only | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` |
+
+Sessions whose source file is later deleted stay searchable. Compressed Codex
+rollouts (`.jsonl.zst`) are not read yet.
