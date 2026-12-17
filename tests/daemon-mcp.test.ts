@@ -55,6 +55,7 @@ describe("MCP over the daemon", () => {
     const read = tools.find((tool) => tool.name === "read_session");
     expect(read?.inputSchema.required).toEqual(["session"]);
     expect(JSON.stringify(read?.inputSchema)).not.toContain("$ref");
+    expect(read?.outputSchema?.required).toEqual(["session", "revision", "exchanges"]);
   });
 
   it("searches, reads, and bookmarks through tool calls", async () => {
@@ -75,6 +76,24 @@ describe("MCP over the daemon", () => {
     expect((recall.structuredContent as { bookmarks: { ref: string }[] }).bookmarks.map((b) => b.ref)).toEqual([hit!.ref]);
   });
 
+  it("announces bookmark changes made through MCP on the events stream", async () => {
+    const controller = new AbortController();
+    const response = await fetch(`http://127.0.0.1:${state.port}/v1/events`, {
+      headers: { authorization: `Bearer ${state.token}` }, signal: controller.signal,
+    });
+    const reader = response.body!.getReader();
+    const added = await client.callTool({ name: "add_bookmark", arguments: { session: "pi:5f0c2a1e" } });
+    const id = (added.structuredContent as { id: number }).id;
+    let received = "";
+    while (!received.includes("event: bookmarks_changed")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      received += new TextDecoder().decode(value);
+    }
+    controller.abort();
+    expect(received).toContain(`event: bookmarks_changed\ndata: {"ids":[${id}]}`);
+  });
+
   it("returns tool errors instead of failing the call", async () => {
     const result = await client.callTool({ name: "read_session", arguments: { session: "nope-nope" } });
     expect(result.isError).toBe(true);
@@ -90,5 +109,8 @@ describe("MCP over the daemon", () => {
     expect(ok.status).toBe(200);
     const spec = await (await fetch(`http://127.0.0.1:${state.port}/v1/openapi.json`, { headers: auth })).json() as { paths: Record<string, unknown> };
     expect(Object.keys(spec.paths)).toContain("/v1/read_session");
+    const readResponse = (spec.paths["/v1/read_session"] as { post: { responses: Record<string, { content: Record<string, { schema: { required?: string[] } }> }> } })
+      .post.responses["200"]?.content["application/json"]?.schema;
+    expect(readResponse?.required).toEqual(["session", "revision", "exchanges"]);
   });
 });

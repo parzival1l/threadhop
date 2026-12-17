@@ -22,9 +22,22 @@ export function inputJsonSchema(schema: Schema.Schema<unknown, unknown, never>):
   return inline(document) as Json;
 }
 
+/** JSON Schema for an operation's result. Shared and recursive types stay as $defs references. */
+export function outputJsonSchema(schema: Schema.Schema<unknown, unknown, never>): Json {
+  const definitions: Record<string, unknown> = {};
+  const root = JSONSchema.fromAST(schema.ast, {
+    definitions: definitions as never, definitionPath: "#/$defs/", topLevelReferenceStrategy: "skip",
+  }) as unknown as Json;
+  return Object.keys(definitions).length ? { ...root, $defs: definitions } : root;
+}
+
 /** The daemon's HTTP API. Every operation is POST /v1/<name> with a JSON body and a bearer token. */
 export function openApiDocument(): Json {
   const paths: Json = {};
+  const definitions: Record<string, unknown> = {};
+  const component = (schema: Schema.Schema<unknown, unknown, never>) => JSONSchema.fromAST(schema.ast, {
+    definitions: definitions as never, definitionPath: "#/components/schemas/", target: "openApi3.1", topLevelReferenceStrategy: "skip",
+  });
   for (const [name, operation] of Object.entries(OPERATIONS)) {
     paths[`/v1/${name}`] = {
       post: {
@@ -32,7 +45,7 @@ export function openApiDocument(): Json {
         summary: operation.summary,
         requestBody: { required: false, content: { "application/json": { schema: inputJsonSchema(operation.input as never) } } },
         responses: {
-          200: { description: "Result. Response shapes are defined in src/api/contract.ts.", content: { "application/json": { schema: { type: "object" } } } },
+          200: { description: "Result", content: { "application/json": { schema: component(operation.output as never) } } },
           400: { $ref: "#/components/responses/Error" },
           401: { $ref: "#/components/responses/Error" },
           404: { $ref: "#/components/responses/Error" },
@@ -44,7 +57,7 @@ export function openApiDocument(): Json {
   paths["/v1/events"] = {
     get: {
       operationId: "events",
-      summary: "Server-sent events. `sessions_changed` carries {keys} after a scan indexes new content.",
+      summary: "Server-sent events. `sessions_changed` carries {keys} after a scan indexes new content; `bookmarks_changed` carries {ids} after a bookmark is added, edited, or removed.",
       responses: { 200: { description: "text/event-stream" } },
     },
   };
@@ -55,6 +68,7 @@ export function openApiDocument(): Json {
     security: [{ bearer: [] }],
     paths,
     components: {
+      schemas: definitions,
       securitySchemes: { bearer: { type: "http", scheme: "bearer" } },
       responses: {
         Error: {

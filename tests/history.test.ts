@@ -1,7 +1,8 @@
 import { appendFileSync, rmSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ApiError } from "../src/api/contract.js";
+import { Schema } from "effect";
+import { ApiError, OPERATIONS, type OperationName } from "../src/api/contract.js";
 import { openHistory, type History } from "../src/app.js";
 import { makeHistoryHome, type HistoryHome } from "./helpers/history-home.js";
 
@@ -145,6 +146,26 @@ describe("history service", () => {
   it("treats query punctuation as text, not FTS syntax", async () => {
     const result = await history.service.call("search", { query: "config.healthDb OR (NEAR" });
     expect(result.hits).toEqual([]);
+  });
+
+  it("returns results that match each operation's published output schema exactly", async () => {
+    const bookmark = await history.service.call("add_bookmark", { session: "codex:0199a1b2-c3d4" });
+    const calls: [OperationName, Record<string, unknown>][] = [
+      ["list_sessions", { includeChildren: true }],
+      ["search", { query: "health", roles: ["user", "assistant", "tool"] }],
+      ["read_session", { session: "opencode:ses_d86daf6ffffeuWQICogSUisGaa", tools: "full", revision: 0 }],
+      ["session_lineage", { session: "codex:0199a1b2-ffff" }],
+      ["list_bookmarks", {}],
+      ["status", {}],
+      ["refresh", {}],
+      ["remove_bookmark", { id: bookmark.id }],
+    ];
+    expect(() => Schema.decodeUnknownSync(OPERATIONS.add_bookmark.output as Schema.Schema<unknown>, { onExcessProperty: "error" })(bookmark)).not.toThrow();
+    for (const [name, input] of calls) {
+      const result = await history.service.call(name, input);
+      const decode = Schema.decodeUnknownSync(OPERATIONS[name].output as Schema.Schema<unknown>, { onExcessProperty: "error" });
+      expect(() => decode(result), name).not.toThrow();
+    }
   });
 
   it.each([

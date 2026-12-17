@@ -2,7 +2,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { ApiError, OPERATIONS, type OperationName, VERSION } from "./api/contract.js";
-import { inputJsonSchema } from "./api/openapi.js";
+import { inputJsonSchema, outputJsonSchema } from "./api/openapi.js";
 import { render } from "./api/render.js";
 import type { HistoryClient } from "./client.js";
 
@@ -24,6 +24,7 @@ export function createMcpServer(client: HistoryClient): Server {
       name,
       description: operation.summary,
       inputSchema: inputJsonSchema(operation.input as never) as { type: "object" },
+      outputSchema: outputJsonSchema(operation.output as never) as { type: "object" },
       annotations: { readOnlyHint: READ_ONLY.has(name), openWorldHint: false },
     })),
   }));

@@ -66,6 +66,8 @@ export interface ServiceOptions {
   readonly indexPath: string;
   /** Scan before reads when the last scan is older than this. Default 2000 ms. */
   readonly freshnessMs?: number;
+  /** Called with bookmark IDs after one is added, edited, or removed, so open viewers can refresh. */
+  readonly onBookmarksChange?: (ids: readonly number[]) => void;
 }
 
 export class HistoryService {
@@ -274,6 +276,7 @@ export class HistoryService {
       String(target.row.role), input.note?.trim() || null, excerpt, new Date().toISOString());
     const [bookmark] = this.bookmarkRow("WHERE b.session_key = ? AND b.message_native_id = ?", target.session.key, String(target.row.native_id));
     if (!bookmark) throw new ApiError("internal", "The bookmark was not saved.");
+    this.options.onBookmarksChange?.([bookmark.id]);
     return bookmark;
   }
 
@@ -293,8 +296,9 @@ export class HistoryService {
   }
 
   private removeBookmark(input: OperationInput<"remove_bookmark">) {
-    const result = this.db.prepare("DELETE FROM bookmarks WHERE id = ?").run(input.id);
-    return { removed: Number(result.changes) > 0 };
+    const removed = Number(this.db.prepare("DELETE FROM bookmarks WHERE id = ?").run(input.id).changes) > 0;
+    if (removed) this.options.onBookmarksChange?.([input.id]);
+    return { removed };
   }
 
   private status() {

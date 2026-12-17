@@ -39,13 +39,15 @@ export async function startDaemon(options: {
   const home = options.home ?? threadhopHome();
   const statePath = daemonStatePath(home);
   const listeners = new Set<ServerResponse>();
+  const broadcast = (event: string, data: unknown) => {
+    const message = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const listener of listeners) listener.write(message);
+  };
   const history = openHistory({
     path: `${home}/history.db`,
     ...(options.adapters ? { adapters: options.adapters } : {}),
-    onChange: (keys) => {
-      const event = `event: sessions_changed\ndata: ${JSON.stringify({ keys })}\n\n`;
-      for (const listener of listeners) listener.write(event);
-    },
+    onChange: (keys) => broadcast("sessions_changed", { keys }),
+    onBookmarksChange: (ids) => broadcast("bookmarks_changed", { ids }),
   });
   const token = randomBytes(24).toString("base64url");
   const expected = Buffer.from(`Bearer ${token}`);

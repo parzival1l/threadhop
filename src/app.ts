@@ -30,6 +30,7 @@ export function openHistory(options: {
   adapters?: readonly SourceAdapter[];
   freshnessMs?: number;
   onChange?: (keys: readonly string[]) => void;
+  onBookmarksChange?: (ids: readonly number[]) => void;
 } = {}): History {
   const path = options.path ?? indexPath();
   const db = openIndex(path);
@@ -37,6 +38,7 @@ export function openHistory(options: {
   const service = new HistoryService(db, indexer, {
     indexPath: path,
     ...(options.freshnessMs !== undefined ? { freshnessMs: options.freshnessMs } : {}),
+    ...(options.onBookmarksChange ? { onBookmarksChange: options.onBookmarksChange } : {}),
   });
   return { db, indexer, service, close: () => db.close() };
 }

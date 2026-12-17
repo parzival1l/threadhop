@@ -85,8 +85,8 @@ Every command talks to a background daemon that the first command starts. It
 owns `~/.config/threadhop/history.db` (override with `THREADHOP_HOME`), rescans
 sources every 5 seconds, and listens on 127.0.0.1 with a bearer token stored in
 `daemon.json`. A UI can use the same API: `POST /v1/<operation>` with JSON,
-`GET /v1/openapi.json` for the contract, and `GET /v1/events` for
-`sessions_changed` notifications.
+`GET /v1/openapi.json` for the contract (request and response schemas), and
+`GET /v1/events` for `sessions_changed` and `bookmarks_changed` notifications.
 
 Where each agent's history is read from (all read-only):
 
