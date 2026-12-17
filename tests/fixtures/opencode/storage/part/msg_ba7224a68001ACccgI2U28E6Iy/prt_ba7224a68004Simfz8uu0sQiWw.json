@@ -1,0 +1,18 @@
+{
+  "id": "prt_ba7224a68004Simfz8uu0sQiWw",
+  "sessionID": "ses_458ddb97fffeHo44OiISqoKMEG",
+  "messageID": "msg_ba7224a68001ACccgI2U28E6Iy",
+  "type": "file",
+  "mime": "text/plain",
+  "filename": "package.json",
+  "url": "file:///Users/dev/code/acme-api/package.json",
+  "source": {
+    "type": "file",
+    "path": "package.json",
+    "text": {
+      "value": "@package.json",
+      "start": 39,
+      "end": 52
+    }
+  }
+}

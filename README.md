@@ -2,10 +2,12 @@
 
 Browse coding-agent sessions and carry useful context between them.
 
-The working Python application is preserved in [`legacy/`](legacy/README.md).
-The TypeScript successor currently contains project tooling, a tested
-session-label helper, validated conversation values, and a read-only Claude
-transcript peek CLI.
+ThreadHop is the history layer under any coding agent. It indexes the
+transcripts Claude Code, Codex, OpenCode, and Pi already keep on disk, including
+sessions started in a plain terminal, and serves search, reads, lineage, and
+bookmarks over MCP and a CLI. It makes no LLM calls.
+
+The previous Python application is preserved in [`legacy/`](legacy/README.md).
 
 ## Repository map
 
@@ -22,7 +24,7 @@ transcript peek CLI.
 
 ## Work on TypeScript
 
-Use Node.js 22.12+ on the 22.x line, 24.x, or 26+ and npm.
+Use Node.js 22.13+ on the 22.x line (for `node:sqlite`), 24.x, or 26+ and npm.
 
 ```bash
 npm ci                 # Install the exact dependencies in package-lock.json
@@ -56,25 +58,52 @@ returns diagnostics for skipped records. `src/turns.ts` selects and renders turn
 dependency references a browser type. Our source and tests remain strictly
 checked without adding browser globals to this Node project.
 
-## Run the Python application
+## Use the history index and MCP server
 
 ```bash
-./threadhop
-./legacy/threadhop peek <session> --last 1
+npm run build
+node dist/cli.js sessions                 # newest sessions from every agent
+node dist/cli.js search "retry strategy"  # full-text search; hits carry message refs
+node dist/cli.js read codex:0199a1b2      # a whole session; --last N or --from/--to for part
+node dist/cli.js lineage <session>        # parents, subagents, and forks
+node dist/cli.js bookmark <ref> --note "why it matters"
+node dist/cli.js mcp                      # MCP server on stdio
 ```
 
-The launcher uses `uv` and its inline dependencies. Existing installed symlinks
-to the repository's `threadhop` path continue to resolve to the Python app.
-The application's existing user data location is unchanged.
+`npm link` puts the same commands on your PATH as `threadhop-next`.
 
-Run the legacy tests with:
+Reads return exactly the exchanges asked for. ThreadHop does not trim or
+summarize them, so each agent decides how much of a session to pull in.
+
+Register the MCP server in a client, for example Claude Code:
 
 ```bash
-uv run --with pytest --with rich --with textual --with watchdog --with pydantic \
-  python -m pytest -q legacy/tests
+claude mcp add threadhop -- node /path/to/threadhop/dist/cli.js mcp
 ```
 
-## Try TypeScript peek
+Every command talks to a background daemon that the first command starts. It
+owns `~/.config/threadhop/history.db` (override with `THREADHOP_HOME`), rescans
+sources every 5 seconds, and listens on 127.0.0.1 with a bearer token stored in
+`daemon.json`. A UI can use the same API: `POST /v1/<operation>` with JSON,
+`GET /v1/openapi.json` for the contract (request and response schemas), and
+`GET /v1/events` for `sessions_changed` and `bookmarks_changed` notifications.
+
+Where each agent's history is read from (all read-only):
+
+| Agent | Location | Override |
+| --- | --- | --- |
+| Claude Code | `~/.claude/projects/**.jsonl`, including subagent files | `CLAUDE_CONFIG_DIR` |
+| Codex | `~/.codex/sessions/` and `archived_sessions/`, legacy and paginated rollouts; names from `session_index.jsonl` | `CODEX_HOME` |
+| OpenCode | `~/.local/share/opencode/opencode.db` (v2 and v1 tables) and the older `storage/` JSON files | `XDG_DATA_HOME`, `OPENCODE_DB` |
+| Pi | `~/.pi/agent/sessions/`, current branch only | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` |
+
+Sessions whose source file is later deleted stay searchable. Compressed Codex
+rollouts (`.jsonl.zst`) are not read yet.
+
+## Read one Claude file with peek
+
+`peek` is the first TypeScript lesson: it reads one explicitly supplied Claude
+file without the index. Use the history commands above for everything else.
 
 ```bash
 npm run --silent cli -- peek tests/fixtures/claude-session.jsonl --last 1
@@ -98,6 +127,20 @@ reconstruct conversation branches. Leading assistant-only output is skipped
 with a diagnostic because it has no human prompt to start a turn. Use a main
 session transcript, not a subagent transcript or another provider's export.
 
-Claude, Codex, OpenCode, and Cursor remain the intended source scope. Only Claude
-is implemented in this CLI so far. Pi, the new UI, a persistent server, and a
-plugin framework are deferred.
+## Run the Python application
+
+```bash
+./threadhop
+./legacy/threadhop peek <session> --last 1
+```
+
+The launcher uses `uv` and its inline dependencies. Existing installed symlinks
+to the repository's `threadhop` path continue to resolve to the Python app.
+The application's existing user data location is unchanged.
+
+Run the legacy tests with:
+
+```bash
+uv run --with pytest --with rich --with textual --with watchdog --with pydantic \
+  python -m pytest -q legacy/tests
+```

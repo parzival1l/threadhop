@@ -1,0 +1,11 @@
+{
+  "id": "prt_ba72261d8001Mi8s0k26ciGu4i",
+  "sessionID": "ses_458ddb97fffeHo44OiISqoKMEG",
+  "messageID": "msg_ba7224e50001GqWw8ckoo2uCeK",
+  "type": "text",
+  "text": "CI fails because lint runs with --max-warnings 0 and src/server.ts imports an unused `debug`. Remove the import (or use it) and the lint step passes.",
+  "time": {
+    "start": 1768035607000,
+    "end": 1768035608800
+  }
+}

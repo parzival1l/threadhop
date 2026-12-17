@@ -1,0 +1,18 @@
+{
+  "id": "prt_ba72269a8001eGIM1xWoG6WqMi",
+  "sessionID": "ses_458ddb97fffeHo44OiISqoKMEG",
+  "messageID": "msg_ba7224e50001GqWw8ckoo2uCeK",
+  "type": "step-finish",
+  "reason": "stop",
+  "snapshot": "5be2c0d9a4f1",
+  "cost": 0.0187,
+  "tokens": {
+    "input": 7420,
+    "output": 391,
+    "reasoning": 64,
+    "cache": {
+      "read": 11264,
+      "write": 0
+    }
+  }
+}

@@ -29,7 +29,7 @@ const decodeRecord = Schema.decodeUnknownEither(ConversationRecord);
 
 // Same cleaning policy as the Python copy/exchange pipeline. This affects the
 // displayed text only; source files are never rewritten.
-function cleanText(text: string, role: "user" | "assistant"): string {
+export function cleanText(text: string, role: "user" | "assistant"): string {
   let cleaned = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "");
   cleaned = cleaned.replace(
     /<(bash-input|bash-stdout|bash-stderr|local-command-caveat|command-name|command-message|command-args)>[\s\S]*?<\/\1>/g,

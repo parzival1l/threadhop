@@ -1,0 +1,26 @@
+{
+  "id": "prt_ba7225620001gk2KC4Kk2C8wO0",
+  "sessionID": "ses_458ddb97fffeHo44OiISqoKMEG",
+  "messageID": "msg_ba7224e50001GqWw8ckoo2uCeK",
+  "type": "tool",
+  "callID": "toolu_01Lq3Vn8Tz5Rb2Xw7Kc4Hd6m",
+  "tool": "bash",
+  "state": {
+    "status": "completed",
+    "input": {
+      "command": "bun run lint",
+      "description": "Run the lint script"
+    },
+    "output": "$ eslint . --max-warnings 0\n\n/Users/dev/code/acme-api/src/server.ts\n  4:10  warning  'debug' is defined but never used  @typescript-eslint/no-unused-vars\n\n1 problem (0 errors, 1 warning)\nESLint found too many warnings (maximum: 0).\nerror: script \"lint\" exited with code 1",
+    "title": "Run the lint script",
+    "metadata": {
+      "output": "$ eslint . --max-warnings 0\n\n/Users/dev/code/acme-api/src/server.ts\n  4:10  warning  'debug' is defined but never used  @typescript-eslint/no-unused-vars\n\n1 problem (0 errors, 1 warning)\nESLint found too many warnings (maximum: 0).\nerror: script \"lint\" exited with code 1",
+      "exit": 1,
+      "description": "Run the lint script"
+    },
+    "time": {
+      "start": 1768035604000,
+      "end": 1768035606800
+    }
+  }
+}

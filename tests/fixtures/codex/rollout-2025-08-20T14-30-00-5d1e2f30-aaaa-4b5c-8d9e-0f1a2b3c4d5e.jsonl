@@ -1,0 +1,8 @@
+{"timestamp":"2025-08-20T14:30:00.100Z","type":"session_meta","payload":{"id":"5d1e2f30-aaaa-4b5c-8d9e-0f1a2b3c4d5e","timestamp":"2025-08-20T14:30:00.100Z","cwd":"/home/dev/legacy-app","originator":"codex_cli_rs","cli_version":"0.105.0","source":"cli","history_mode":"legacy"}}
+{"timestamp":"2025-08-20T14:30:00.120Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/home/dev/legacy-app</cwd>\n</environment_context>"}]}}
+{"timestamp":"2025-08-20T14:30:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Why does the migration fail on sqlite?"}]}}
+{"timestamp":"2025-08-20T14:30:01.010Z","type":"event_msg","payload":{"type":"user_message","message":"Why does the migration fail on sqlite?","images":[]}}
+{"timestamp":"2025-08-20T14:30:02.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"bash\",\"-lc\",\"npm run migrate\"]}","call_id":"call_legacy1"}}
+{"timestamp":"2025-08-20T14:30:03.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_legacy1","output":"{\"output\":\"Error: ALTER COLUMN is not supported\",\"metadata\":{\"exit_code\":1}}"}}
+{"timestamp":"2025-08-20T14:30:04.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"SQLite cannot ALTER COLUMN; the migration needs a table rebuild."}]}}
+{"timestamp":"2025-08-20T14:30:04.010Z","type":"event_msg","payload":{"type":"agent_message","message":"SQLite cannot ALTER COLUMN; the migration needs a table rebuild."}}
