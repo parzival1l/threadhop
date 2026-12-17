@@ -3,15 +3,13 @@ import { ROLES, SOURCES } from "../history/model.js";
 
 // The single contract for every client. The daemon validates requests with these
 // schemas; MCP tool input schemas and the OpenAPI document are generated from them.
-// Sizes are measured in characters (UTF-16 code units), not tokens.
+// Lists are paged; reads return exactly the exchanges asked for, so each agent
+// decides how much of a session to pull into its context.
 
 export const LIMITS = {
   listSessions: { default: 20, max: 100 },
   search: { default: 10, max: 50 },
   bookmarks: { default: 20, max: 100 },
-  readBudget: { default: 12_000, max: 200_000 },
-  messageChars: { default: 4_000, max: 200_000 },
-  readMessage: { default: 8_000, max: 200_000 },
 } as const;
 
 const Count = Schema.Int.pipe(Schema.positive());
@@ -51,29 +49,15 @@ export const SearchInput = Schema.Struct({
 export const ReadSessionInput = Schema.Struct({
   session: SessionRef,
   last: Schema.optional(Count.annotations({
-    description: "Read at most this many of the latest exchanges. Without `from`, the read always keeps the original request and fills the rest of the budget with the newest exchanges.",
+    description: "Read only the latest N exchanges. Cannot be combined with `from`/`to`.",
   })),
-  from: Schema.optional(Count.annotations({ description: "First exchange to read (1-based). Use with `to`, or alone to page forward." })),
+  from: Schema.optional(Count.annotations({ description: "First exchange to read (1-based)." })),
   to: Schema.optional(Count.annotations({ description: "Last exchange to read, inclusive." })),
-  budget: Schema.optional(Count.annotations({
-    description: `Response budget in characters. Default ${LIMITS.readBudget.default}; maximum ${LIMITS.readBudget.max}.`,
-  })),
-  messageChars: Schema.optional(Count.annotations({
-    description: `Longest text shown for one message before it is cut; fetch the rest with read_message. Default ${LIMITS.messageChars.default}.`,
-  })),
   tools: Schema.optional(Schema.Literal("summary", "full", "none").annotations({
     description: "How to show tool calls: one summary line each (default), the stored excerpt of their output, or not at all.",
   })),
   revision: Schema.optional(Schema.Int.annotations({
     description: "Revision from an earlier read. The response says whether the session changed since then.",
-  })),
-});
-
-export const ReadMessageInput = Schema.Struct({
-  ref: Text("Message reference from a read or search result, such as `claude:5f0c…#a1b2`."),
-  offset: Schema.optional(Schema.NonNegativeInt.annotations({ description: "Character offset to start from. Default 0." })),
-  length: Schema.optional(Count.annotations({
-    description: `Characters to return. Default ${LIMITS.readMessage.default}; maximum ${LIMITS.readMessage.max}.`,
   })),
 });
 
@@ -105,17 +89,12 @@ export const OPERATIONS = {
   search: {
     input: SearchInput,
     mcp: true,
-    summary: "Full-text search across all indexed sessions. Each hit has a message ref, its session key, and its exchange number for a follow-up read_session or read_message.",
+    summary: "Full-text search across all indexed sessions. Each hit has a message ref, its session key, and its exchange number for a follow-up read_session.",
   },
   read_session: {
     input: ReadSessionInput,
     mcp: true,
-    summary: "Read a session's cleaned exchanges (a human prompt and everything until the next one) within a character budget. By default returns the original request plus the latest exchanges and lists what it skipped, so you can fetch more with `from`/`to`.",
-  },
-  read_message: {
-    input: ReadMessageInput,
-    mcp: true,
-    summary: "Read one message's full text in pages, for messages that read_session cut short.",
+    summary: "Read a session's cleaned exchanges (a human prompt and everything until the next one). Returns the whole session unless you pass `last` or `from`/`to`; check the session's exchangeCount from list_sessions or search to choose a range.",
   },
   session_lineage: {
     input: LineageInput,
@@ -188,18 +167,11 @@ export interface ReadMessageView {
   readonly isError?: boolean;
   readonly timestamp: string | null;
   readonly text: string;
-  /** Present when `text` was cut; continue with read_message from `nextOffset`. */
-  readonly truncated?: { readonly totalChars: number; readonly nextOffset: number };
 }
 
 export interface ExchangeView {
   readonly index: number;
   readonly messages: readonly ReadMessageView[];
-  /**
-   * Messages left out to fit the budget. The prompt and the latest replies are kept
-   * first and tool calls are dropped first; read this exchange with a larger budget to see them.
-   */
-  readonly hiddenMessages?: number;
 }
 
 export interface ReadSessionResult {
@@ -208,24 +180,6 @@ export interface ReadSessionResult {
   /** True when the request's `revision` no longer matches. */
   readonly changedSinceRevision?: boolean;
   readonly exchanges: readonly ExchangeView[];
-  readonly omitted: {
-    readonly count: number;
-    readonly ranges: readonly { readonly from: number; readonly to: number }[];
-    readonly previews: readonly { readonly index: number; readonly prompt: string }[];
-  };
-  readonly next?: { readonly from: number };
-  readonly budget: { readonly unit: "characters"; readonly limit: number; readonly used: number };
-}
-
-export interface ReadMessageResult {
-  readonly ref: string;
-  readonly sessionKey: string;
-  readonly exchange: number;
-  readonly role: (typeof ROLES)[number];
-  readonly totalChars: number;
-  readonly offset: number;
-  readonly text: string;
-  readonly nextOffset?: number;
 }
 
 export interface LineageNode {
@@ -273,7 +227,6 @@ export interface OperationResults {
   list_sessions: ListSessionsResult;
   search: SearchResult;
   read_session: ReadSessionResult;
-  read_message: ReadMessageResult;
   session_lineage: LineageResult;
   add_bookmark: Bookmark;
   list_bookmarks: ListBookmarksResult;

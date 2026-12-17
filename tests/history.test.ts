@@ -21,7 +21,7 @@ afterEach(() => {
 const read = (session: string, input: Record<string, unknown> = {}) =>
   history.service.call("read_session", { session, ...input });
 const texts = async (session: string) =>
-  (await read(session, { budget: 200_000 })).exchanges.flatMap((e) => e.messages.map((m) => `${m.role}: ${m.text}`));
+  (await read(session)).exchanges.flatMap((e) => e.messages.map((m) => `${m.role}: ${m.text}`));
 
 describe("source adapters", () => {
   it("indexes every source with subagent and fork lineage", async () => {
@@ -114,28 +114,18 @@ describe("indexer", () => {
 });
 
 describe("history service", () => {
-  it("pins the original request and lists skipped exchanges when the budget is tight", async () => {
-    const result = await read("opencode:ses_d86daf6ffffeuWQICogSUisGaa", { budget: 400 });
-    expect(result.exchanges[0]?.index).toBe(1);
-    expect(result.exchanges[0]?.messages[0]?.text).toContain("GET /health returns 500");
-    expect(result.budget.used).toBeLessThanOrEqual(400 + 200);
-    // Exchange 2 either fits or is reported; nothing disappears silently.
-    const shown = new Set(result.exchanges.map((e) => e.index));
-    const omitted = result.omitted.ranges.flatMap((r) => Array.from({ length: r.to - r.from + 1 }, (_, i) => r.from + i));
-    expect([...shown, ...omitted].sort()).toEqual([1, 2]);
-  });
-
-  it("returns a long message in pages that reassemble exactly", async () => {
-    const ref = "opencode:ses_d86daf6ffffeuWQICogSUisGaa#msg_279252c28001IK2I2uuyCayWSY";
-    const whole = await history.service.call("read_message", { ref, length: 200_000 });
-    let text = "";
-    for (let offset: number | undefined = 0; offset !== undefined;) {
-      const page: Awaited<ReturnType<typeof history.service.call<"read_message">>> =
-        await history.service.call("read_message", { ref, offset, length: 37 });
-      text += page.text;
-      offset = page.nextOffset;
-    }
-    expect(text).toBe(whole.text);
+  it("returns exactly the exchanges asked for, with nothing trimmed", async () => {
+    const key = "codex:0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    const whole = await read(key);
+    expect(whole.exchanges.map((e) => e.index)).toEqual([1, 2]);
+    expect((await read(key, { last: 1 })).exchanges.map((e) => e.index)).toEqual([2]);
+    expect((await read(key, { from: 1, to: 1 })).exchanges.map((e) => e.index)).toEqual([1]);
+    expect((await read(key, { last: 5 })).exchanges).toEqual(whole.exchanges);
+    // Tool output is kept in full when asked for, and as a one-line summary by default.
+    const full = await read(key, { from: 1, to: 1, tools: "full" });
+    const tool = full.exchanges[0]?.messages.find((m) => m.role === "tool");
+    expect(tool?.text).toContain("src/routes/orders.ts:22");
+    expect(whole.exchanges[0]?.messages.find((m) => m.role === "tool")?.text).not.toContain("\n");
   });
 
   it("searches across agents and pages without gaps or duplicates", async () => {
@@ -160,6 +150,7 @@ describe("history service", () => {
   it.each([
     ["read_session", { session: "zz" }, "not_found"],
     ["read_session", { session: "opencode:ses_d86" }, "ambiguous"],
+    ["read_session", { session: "pi:5f0c2a1e", last: 1, from: 1 }, "invalid_input"],
     ["search", { query: "health", cursor: "not-a-cursor" }, "invalid_input"],
     ["list_sessions", { limit: 0 }, "invalid_input"],
     ["list_sessions", { unknown: true }, "invalid_input"],

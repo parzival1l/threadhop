@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { Either, ParseResult, Schema } from "effect";
 import type { Indexer, ScanReport } from "../index/indexer.js";
 import {
-  ApiError, type Bookmark, type ExchangeView, LIMITS, type LineageNode, OPERATIONS, type OperationInput,
+  ApiError, type Bookmark, LIMITS, type LineageNode, OPERATIONS, type OperationInput,
   type OperationName, type OperationResults, type ReadMessageView, type SessionSummary, VERSION,
 } from "./contract.js";
 
@@ -17,7 +17,6 @@ const SESSION_FROM = "sessions s JOIN units u ON u.locator = s.locator";
 const clamp = (value: number | undefined, bounds: { default: number; max: number }) =>
   Math.min(value ?? bounds.default, bounds.max);
 const nullable = (value: unknown) => (value == null ? null : String(value));
-const MESSAGE_OVERHEAD = 24; // Approximate characters a rendered message adds beyond its text (role label, ref).
 
 function toSummary(row: Row): SessionSummary {
   return {
@@ -78,7 +77,6 @@ export class HistoryService {
       list_sessions: (input) => this.listSessions(input),
       search: (input) => this.search(input),
       read_session: (input) => this.readSession(input),
-      read_message: (input) => this.readMessage(input),
       session_lineage: (input) => this.lineage(input),
       add_bookmark: (input) => this.addBookmark(input),
       list_bookmarks: (input) => this.listBookmarks(input),
@@ -166,139 +164,38 @@ export class HistoryService {
 
   private readSession(input: OperationInput<"read_session">) {
     const session = this.resolveSession(input.session);
-    const budget = clamp(input.budget, LIMITS.readBudget);
-    const messageChars = Math.min(clamp(input.messageChars, LIMITS.messageChars), budget);
+    if (input.last !== undefined && (input.from !== undefined || input.to !== undefined)) {
+      throw new ApiError("invalid_input", "Pass either `last` or `from`/`to`, not both.");
+    }
+    const from = input.last !== undefined ? Math.max(1, session.exchangeCount - input.last + 1) : input.from ?? 0;
+    const to = input.to ?? Number.MAX_SAFE_INTEGER;
+    if (from > to) throw new ApiError("invalid_input", "`from` must not be greater than `to`.");
     const tools = input.tools ?? "summary";
     const rows = this.db.prepare(`SELECT native_id, role, exchange, tool_name, is_error, timestamp, text FROM messages
-      WHERE session_key = ? ${tools === "none" ? "AND role != 'tool'" : ""} ORDER BY seq`).all(session.key);
+      WHERE session_key = ? AND exchange BETWEEN ? AND ? ${tools === "none" ? "AND role != 'tool'" : ""} ORDER BY seq`)
+      .all(session.key, from, to);
 
-    const byExchange = new Map<number, Row[]>();
+    const exchanges: { index: number; messages: ReadMessageView[] }[] = [];
     for (const row of rows) {
       const index = Number(row.exchange);
-      byExchange.set(index, [...(byExchange.get(index) ?? []), row]);
-    }
-    const indexes = [...byExchange.keys()].sort((a, b) => a - b);
-    const view = (row: Row, cap: number): ReadMessageView => {
-      let full = String(row.text);
-      if (row.role === "tool" && tools === "summary") full = full.split("\n")[0] ?? "";
-      const text = full.length > cap ? full.slice(0, cap) : full;
-      return {
+      const text = String(row.text);
+      const message: ReadMessageView = {
         ref: `${session.key}#${String(row.native_id)}`,
         role: String(row.role) as ReadMessageView["role"],
         ...(row.tool_name ? { toolName: String(row.tool_name) } : {}),
         ...(Number(row.is_error) === 1 ? { isError: true } : {}),
         timestamp: nullable(row.timestamp),
-        text,
-        ...(full.length > cap ? { truncated: { totalChars: String(row.text).length, nextOffset: cap } } : {}),
+        text: row.role === "tool" && tools === "summary" ? text.split("\n")[0] ?? "" : text,
       };
-    };
-    const cost = (message: ReadMessageView) => message.text.length + MESSAGE_OVERHEAD;
-    let used = 0;
-    const RANK = { user: 0, assistant: 1, tool: 2 } as const;
-    /**
-     * Adds an exchange within `room`. When it does not fit whole, keeps the prompt, then the
-     * latest replies, then the latest tool calls, in their original order. Returns undefined
-     * when nothing fits, unless `force` allows shortening the prompt to fit.
-     */
-    const take = (index: number, room: number, force: boolean): ExchangeView | undefined => {
-      const source = byExchange.get(index) ?? [];
-      const views = source.map((row) => view(row, messageChars));
-      const total = views.reduce((sum, message) => sum + cost(message), 0);
-      if (total <= room) {
-        used += total;
-        return { index, messages: views };
-      }
-      const order = views.map((_, position) => position)
-        .sort((a, b) => RANK[views[a]!.role] - RANK[views[b]!.role] || b - a);
-      const chosen = new Set<number>();
-      let spent = 0;
-      for (const position of order) {
-        const size = cost(views[position]!);
-        if (spent + size <= room) { chosen.add(position); spent += size; }
-      }
-      let messages = [...chosen].sort((a, b) => a - b).map((position) => views[position]!);
-      if (messages.length === 0) {
-        const left = room - MESSAGE_OVERHEAD;
-        if (!force || left < 200 || !source[0]) return undefined;
-        messages = [view(source[0], left)];
-        spent = cost(messages[0]!);
-      }
-      used += spent;
-      return { index, messages, hiddenMessages: source.length - messages.length };
-    };
-
-    const exchanges: ExchangeView[] = [];
-    let next: { from: number } | undefined;
-    const ranged = input.from !== undefined || input.to !== undefined;
-    if (ranged) {
-      const from = input.from ?? 1;
-      const to = input.to ?? Number.MAX_SAFE_INTEGER;
-      if (from > to) throw new ApiError("invalid_input", "`from` must not be greater than `to`.");
-      for (const index of indexes.filter((i) => i >= from && i <= to)) {
-        const exchange = take(index, budget - used, exchanges.length === 0);
-        if (!exchange) { next = { from: index }; break; }
-        exchanges.push(exchange);
-        if (exchange.hiddenMessages) { next = { from: index + 1 }; break; }
-      }
-    } else {
-      // Budgeted handoff: everything if it fits; otherwise the original request
-      // plus the newest exchanges that fit, with a list of what was skipped.
-      const candidates = input.last !== undefined ? indexes.slice(-input.last) : indexes;
-      const exchangeCost = (index: number) =>
-        (byExchange.get(index) ?? []).reduce((sum, row) => sum + cost(view(row, messageChars)), 0);
-      if (candidates.reduce((sum, index) => sum + exchangeCost(index), 0) <= budget) {
-        for (const index of candidates) {
-          const exchange = take(index, budget - used, true);
-          if (exchange) exchanges.push(exchange);
-        }
-      } else {
-        const reserve = Math.min(1500, Math.floor(budget / 8)); // room for the list of skipped exchanges
-        const first = indexes.find((index) => index >= 1);
-        const prompt = first === undefined ? undefined : byExchange.get(first)?.find((row) => row.role === "user");
-        const pinned: ExchangeView[] = [];
-        if (first !== undefined && prompt && first !== candidates.at(-1)) {
-          const message = view(prompt, Math.min(messageChars, 2000));
-          used += cost(message);
-          pinned.push({ index: first, messages: [message], hiddenMessages: (byExchange.get(first)?.length ?? 1) - 1 });
-        }
-        const tail: ExchangeView[] = [];
-        for (const index of [...candidates].reverse()) {
-          if (pinned.length > 0 && index <= (first ?? 0)) break;
-          const exchange = take(index, budget - used - reserve, tail.length === 0);
-          if (!exchange) break;
-          tail.unshift(exchange);
-          if (exchange.hiddenMessages) break;
-        }
-        exchanges.push(...pinned, ...tail);
-      }
+      const current = exchanges.at(-1);
+      if (current?.index === index) current.messages.push(message);
+      else exchanges.push({ index, messages: [message] });
     }
-
-    const included = new Set(exchanges.map((exchange) => exchange.index));
-    const inScope = ranged ? indexes.filter((index) => index >= (input.from ?? 1) && index <= (input.to ?? Infinity)) : indexes;
-    const omittedIndexes = inScope.filter((index) => !included.has(index));
-    const ranges: { from: number; to: number }[] = [];
-    for (const index of omittedIndexes) {
-      const last = ranges.at(-1);
-      if (last && last.to === index - 1) last.to = index;
-      else ranges.push({ from: index, to: index });
-    }
-    const previewRows = omittedIndexes.length <= 20 ? omittedIndexes : [...omittedIndexes.slice(0, 10), ...omittedIndexes.slice(-10)];
-    const previews = previewRows.flatMap((index) => {
-      const prompt = byExchange.get(index)?.find((row) => row.role === "user");
-      if (!prompt) return [];
-      const line = String(prompt.text).replace(/\s+/g, " ").trim();
-      return [{ index, prompt: line.length > 120 ? `${line.slice(0, 119)}…` : line }];
-    });
-    used += previews.reduce((sum, preview) => sum + preview.prompt.length + 12, 0);
-
     return {
       session,
       revision: session.revision,
       ...(input.revision !== undefined ? { changedSinceRevision: input.revision !== session.revision } : {}),
       exchanges,
-      omitted: { count: omittedIndexes.length, ranges, previews },
-      ...(next ? { next } : {}),
-      budget: { unit: "characters" as const, limit: budget, used },
     };
   }
 
@@ -310,24 +207,6 @@ export class HistoryService {
       .get(session.key, ref.slice(hash + 1));
     if (!row) throw new ApiError("not_found", `No message ${ref.slice(hash + 1)} in session ${session.key}.`);
     return { session, row };
-  }
-
-  private readMessage(input: OperationInput<"read_message">) {
-    const { session, row } = this.messageByRef(input.ref);
-    const text = String(row.text);
-    const offset = input.offset ?? 0;
-    const length = clamp(input.length, LIMITS.readMessage);
-    const end = Math.min(text.length, offset + length);
-    return {
-      ref: `${session.key}#${String(row.native_id)}`,
-      sessionKey: session.key,
-      exchange: Number(row.exchange),
-      role: String(row.role) as ReadMessageView["role"],
-      totalChars: text.length,
-      offset,
-      text: text.slice(offset, end),
-      ...(end < text.length ? { nextOffset: end } : {}),
-    };
   }
 
   private lineage(input: OperationInput<"session_lineage">) {

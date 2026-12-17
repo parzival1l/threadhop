@@ -7,7 +7,8 @@ The repository is transitioning from Python to TypeScript incrementally.
 - `legacy/` contains the runnable Python application, its tests, plugin, and
   historical design/release documents. Read `legacy/AGENTS.md` for that code;
   its paths are relative to `legacy/` unless stated otherwise.
-- The first TypeScript goal is a file-based CLI that prints the last main-agent turn.
+- The active TypeScript path is the history index, daemon, and MCP server
+  described below. File-based `peek` remains as the first lesson.
 - `docs/research/` collects evidence. It does not mandate a shared model.
 - One root TypeScript ESM package is configured with strict typechecking,
   Vitest, and stable Effect 3 (including Effect Schema). `src/` holds source and
@@ -19,8 +20,8 @@ The repository is transitioning from Python to TypeScript incrementally.
 - `src/turns.ts` selects and renders existing turns without filesystem access.
 - `src/claude-transcript.ts` parses main-agent Claude JSONL into turns and
   diagnostics, with an Effect wrapper for read-only file access.
-- `src/cli.ts` runs file-based peek. Use `npm run --silent cli -- peek <path>
-  --last 1`. `npm run build` emits `src/` to ignored `dist/`; subprocess tests
+- `src/cli.ts` runs the history commands (`sessions`, `search`, `read`, …),
+  `daemon`, `mcp`, and file-based `peek <path> --last 1`. `npm run build` emits `src/` to ignored `dist/`; subprocess tests
   rebuild the CLI before running. Keep the root Python launcher unchanged.
 - Keep the existing Python app usable while developing its successor. Root
   launch/install and marketplace discovery paths are compatibility surfaces.
@@ -40,4 +41,5 @@ The repository is transitioning from Python to TypeScript incrementally.
   `src/daemon.ts` serves it on 127.0.0.1 with a bearer token in
   `daemon.json`; the CLI, `src/mcp.ts`, and any UI are thin clients through
   `src/client.ts`. Keep enum-like SQL columns built from the model's constants.
-- No LLM calls anywhere in the history path; reads are budgeted instead.
+- No LLM calls anywhere in the history path. Reads return exactly the
+  exchanges requested, without trimming or summaries; lists are paged.

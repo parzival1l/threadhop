@@ -1,5 +1,5 @@
 import type {
-  Bookmark, LineageNode, ListBookmarksResult, ListSessionsResult, OperationName, OperationResults, ReadMessageResult,
+  Bookmark, LineageNode, ListBookmarksResult, ListSessionsResult, OperationName, OperationResults,
   ReadSessionResult, SearchResult, SessionSummary, StatusResult,
 } from "./contract.js";
 
@@ -37,43 +37,15 @@ function readSession(result: ReadSessionResult): string {
     `${session.key} · ${session.exchangeCount} exchanges · revision ${result.revision}${session.project ? ` · ${session.project}` : ""}${session.parentKey ? ` · ${session.relation} of ${session.parentKey}` : ""}`,
   ];
   if (result.changedSinceRevision) lines.push("Note: this session changed since the revision you passed.");
-  let printedOmitted = false;
-  const printOmitted = () => {
-    if (printedOmitted || result.omitted.count === 0) return;
-    printedOmitted = true;
-    const ranges = result.omitted.ranges.map((r) => (r.from === r.to ? `${r.from}` : `${r.from}–${r.to}`)).join(", ");
-    lines.push("", `[${result.omitted.count} exchange${result.omitted.count === 1 ? "" : "s"} not shown: ${ranges}. Read them with from/to.]`);
-    for (const preview of result.omitted.previews) lines.push(`  ${preview.index}. ${preview.prompt}`);
-  };
-  for (const [position, exchange] of result.exchanges.entries()) {
-    // Skipped exchanges are listed where they fall: after the pinned first exchange, or at the end.
-    const previous = result.exchanges[position - 1];
-    if (previous && exchange.index > previous.index + 1) printOmitted();
+  if (result.exchanges.length === 0) lines.push("", "No exchanges in that range.");
+  for (const exchange of result.exchanges) {
     lines.push("", `## Exchange ${exchange.index}`);
     for (const message of exchange.messages) {
-      const label = message.role === "tool"
-        ? `Tool${message.isError ? " (failed)" : ""}`
-        : message.role === "user" ? "User" : "Assistant";
-      if (message.role === "tool") lines.push(`${label} [${message.ref}]: ${message.text}`);
-      else lines.push(`${label} [${message.ref}]:`, message.text);
-      if (message.truncated) {
-        lines.push(`[cut at ${message.truncated.nextOffset} of ${message.truncated.totalChars} characters; read_message ref "${message.ref}" offset ${message.truncated.nextOffset}]`);
-      }
-    }
-    if (exchange.hiddenMessages) {
-      lines.push(`[${exchange.hiddenMessages} more message${exchange.hiddenMessages === 1 ? "" : "s"} in this exchange; read from ${exchange.index} to ${exchange.index} with a larger budget]`);
+      if (message.role === "tool") lines.push(`Tool${message.isError ? " (failed)" : ""} [${message.ref}]: ${message.text}`);
+      else lines.push(`${message.role === "user" ? "User" : "Assistant"} [${message.ref}]:`, message.text);
     }
   }
-  printOmitted();
-  if (result.next) lines.push("", `[budget reached; continue with from ${result.next.from}]`);
   return lines.join("\n");
-}
-
-function readMessage(result: ReadMessageResult): string {
-  const tail = result.nextOffset !== undefined
-    ? `\n\n[characters ${result.offset}–${result.nextOffset} of ${result.totalChars}; continue with offset ${result.nextOffset}]`
-    : "";
-  return `${result.text}${tail}`;
 }
 
 function lineage(result: OperationResults["session_lineage"]): string {
@@ -117,7 +89,6 @@ export function render<N extends OperationName>(name: N, result: OperationResult
     case "list_sessions": return listSessions(value as ListSessionsResult);
     case "search": return search(value as SearchResult);
     case "read_session": return readSession(value as ReadSessionResult);
-    case "read_message": return readMessage(value as ReadMessageResult);
     case "session_lineage": return lineage(value as OperationResults["session_lineage"]);
     case "add_bookmark": return `Bookmarked:\n${bookmark(value as Bookmark)}`;
     case "list_bookmarks": return listBookmarks(value as ListBookmarksResult);

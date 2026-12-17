@@ -8,10 +8,10 @@ import type { HistoryClient } from "./client.js";
 
 const INSTRUCTIONS = `ThreadHop indexes past coding-agent sessions on this machine (Claude Code, Codex, OpenCode, Pi), including ones started in a terminal.
 Use search to find where something was discussed, then read_session with the hit's session key (and its exchange number as from/to) to read the context.
-read_session returns the original request plus the latest exchanges within a character budget and lists what it skipped; fetch more with from/to, and use read_message for a message that was cut.
+read_session returns the whole session unless you pass last or from/to; check exchangeCount first and read only what you need.
 Only add bookmarks when the person asks you to remember or mark something.`;
 
-const READ_ONLY = new Set<OperationName>(["list_sessions", "search", "read_session", "read_message", "session_lineage", "list_bookmarks"]);
+const READ_ONLY = new Set<OperationName>(["list_sessions", "search", "read_session", "session_lineage", "list_bookmarks"]);
 
 /** Builds the MCP server. Every tool forwards to the daemon through `client`. */
 export function createMcpServer(client: HistoryClient): Server {

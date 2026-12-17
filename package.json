@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "ThreadHop: a local history index and MCP server for coding-agent sessions",
+  "bin": {
+    "threadhop-next": "dist/cli.js"
+  },
   "license": "MIT",
   "engines": {
     "node": "^22.13.0 || ^24.0.0 || >=26.0.0"

@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { parseArgs } from "node:util";
 import { Effect, Either } from "effect";
 import { readClaudeTranscript } from "./claude-transcript.js";
@@ -11,8 +12,7 @@ const usage = `Usage: threadhop-next <command> [options]
 History (served by a background daemon that indexes Claude Code, Codex, OpenCode, and Pi):
   sessions [--source S] [--project P] [--query Q] [--all] [--limit N]
   search <words...> [--source S] [--project P] [--session S] [--tools] [--limit N]
-  read <session> [--last N] [--from A] [--to B] [--budget CHARS] [--tool-output summary|full|none]
-  message <ref> [--offset N] [--length N]
+  read <session> [--last N] [--from A] [--to B] [--tool-output summary|full|none]
   lineage <session>
   bookmark <ref|session> [--note TEXT]
   bookmarks [--query Q] [--session S]
@@ -83,8 +83,8 @@ async function runPeek(args: string[]): Promise<number> {
 const HISTORY_OPTIONS = {
   source: { type: "string" }, project: { type: "string" }, query: { type: "string" }, session: { type: "string" },
   all: { type: "boolean" }, tools: { type: "boolean" }, limit: { type: "string" }, cursor: { type: "string" },
-  last: { type: "string" }, from: { type: "string" }, to: { type: "string" }, budget: { type: "string" },
-  "tool-output": { type: "string" }, offset: { type: "string" }, length: { type: "string" }, note: { type: "string" },
+  last: { type: "string" }, from: { type: "string" }, to: { type: "string" },
+  "tool-output": { type: "string" }, note: { type: "string" },
   json: { type: "boolean" }, help: { type: "boolean", short: "h" },
 } as const;
 
@@ -118,10 +118,7 @@ function historyRequest(command: string, args: string[]): { name: OperationName;
         session: values.session, roles: values.tools ? ["user", "assistant", "tool"] : undefined, ...page }) };
     case "read":
       return { name: "read_session", json, input: defined({ session: one("session"), last: int(values.last, "last"),
-        from: int(values.from, "from"), to: int(values.to, "to"), budget: int(values.budget, "budget"), tools: values["tool-output"] }) };
-    case "message":
-      return { name: "read_message", json, input: defined({ ref: one("message ref"), offset: int(values.offset, "offset"),
-        length: int(values.length, "length") }) };
+        from: int(values.from, "from"), to: int(values.to, "to"), tools: values["tool-output"] }) };
     case "lineage":
       return { name: "session_lineage", json, input: { session: one("session") } };
     case "bookmark": {
@@ -142,7 +139,7 @@ function historyRequest(command: string, args: string[]): { name: OperationName;
   }
 }
 
-const HISTORY_COMMANDS = new Set(["sessions", "search", "read", "message", "lineage", "bookmark", "bookmarks", "unbookmark", "status", "refresh"]);
+const HISTORY_COMMANDS = new Set(["sessions", "search", "read", "lineage", "bookmark", "bookmarks", "unbookmark", "status", "refresh"]);
 
 async function main(args: string[]): Promise<number> {
   const [command, ...rest] = args;

@@ -2,10 +2,12 @@
 
 Browse coding-agent sessions and carry useful context between them.
 
-The working Python application is preserved in [`legacy/`](legacy/README.md).
-The TypeScript successor currently contains project tooling, a tested
-session-label helper, validated conversation values, and a read-only Claude
-transcript peek CLI.
+ThreadHop is the history layer under any coding agent. It indexes the
+transcripts Claude Code, Codex, OpenCode, and Pi already keep on disk, including
+sessions started in a plain terminal, and serves search, reads, lineage, and
+bookmarks over MCP and a CLI. It makes no LLM calls.
+
+The previous Python application is preserved in [`legacy/`](legacy/README.md).
 
 ## Repository map
 
@@ -22,7 +24,7 @@ transcript peek CLI.
 
 ## Work on TypeScript
 
-Use Node.js 22.12+ on the 22.x line, 24.x, or 26+ and npm.
+Use Node.js 22.13+ on the 22.x line (for `node:sqlite`), 24.x, or 26+ and npm.
 
 ```bash
 npm ci                 # Install the exact dependencies in package-lock.json
@@ -56,67 +58,22 @@ returns diagnostics for skipped records. `src/turns.ts` selects and renders turn
 dependency references a browser type. Our source and tests remain strictly
 checked without adding browser globals to this Node project.
 
-## Run the Python application
-
-```bash
-./threadhop
-./legacy/threadhop peek <session> --last 1
-```
-
-The launcher uses `uv` and its inline dependencies. Existing installed symlinks
-to the repository's `threadhop` path continue to resolve to the Python app.
-The application's existing user data location is unchanged.
-
-Run the legacy tests with:
-
-```bash
-uv run --with pytest --with rich --with textual --with watchdog --with pydantic \
-  python -m pytest -q legacy/tests
-```
-
-## Try TypeScript peek
-
-```bash
-npm run --silent cli -- peek tests/fixtures/claude-session.jsonl --last 1
-npm run --silent cli -- peek /path/to/main-session.jsonl --last 3
-```
-
-Peek reads an explicitly supplied Claude Code transcript. A turn starts with a
-human prompt and continues through its associated last assistant response; tool
-cycles do not start new turns. The default is one turn. Tool output, injected
-skill/command text, and marked subagent records are omitted. A prompt waiting
-for a reply is printed as-is.
-An image/document-only prompt is shown as an attachment placeholder so it still
-starts its own turn; attachment contents are not rendered.
-
-The executable writes conversation text to stdout and skipped-record diagnostics
-to stderr. Exit codes: `0` for success/help, `1` for unreadable files or no
-main-agent turns, `2` for invalid command arguments. Use `--help` for usage.
-
-This first reader loads one file into memory. It does not discover sessions or
-reconstruct conversation branches. Leading assistant-only output is skipped
-with a diagnostic because it has no human prompt to start a turn. Use a main
-session transcript, not a subagent transcript or another provider's export.
-
-`peek` reads one Claude file directly. The history index below covers every
-supported agent.
-
-## History index and MCP server
-
-ThreadHop indexes the transcripts that Claude Code, Codex, OpenCode, and Pi
-already keep on disk, including sessions started in a plain terminal, and
-serves them to any agent over MCP. Nothing calls an LLM: reads are budgeted
-instead of summarized.
+## Use the history index and MCP server
 
 ```bash
 npm run build
 node dist/cli.js sessions                 # newest sessions from every agent
 node dist/cli.js search "retry strategy"  # full-text search; hits carry message refs
-node dist/cli.js read codex:0199a1b2      # original request + latest exchanges in a budget
+node dist/cli.js read codex:0199a1b2      # a whole session; --last N or --from/--to for part
 node dist/cli.js lineage <session>        # parents, subagents, and forks
 node dist/cli.js bookmark <ref> --note "why it matters"
 node dist/cli.js mcp                      # MCP server on stdio
 ```
+
+`npm link` puts the same commands on your PATH as `threadhop-next`.
+
+Reads return exactly the exchanges asked for. ThreadHop does not trim or
+summarize them, so each agent decides how much of a session to pull in.
 
 Register the MCP server in a client, for example Claude Code:
 
@@ -142,3 +99,48 @@ Where each agent's history is read from (all read-only):
 
 Sessions whose source file is later deleted stay searchable. Compressed Codex
 rollouts (`.jsonl.zst`) are not read yet.
+
+## Read one Claude file with peek
+
+`peek` is the first TypeScript lesson: it reads one explicitly supplied Claude
+file without the index. Use the history commands above for everything else.
+
+```bash
+npm run --silent cli -- peek tests/fixtures/claude-session.jsonl --last 1
+npm run --silent cli -- peek /path/to/main-session.jsonl --last 3
+```
+
+Peek reads an explicitly supplied Claude Code transcript. A turn starts with a
+human prompt and continues through its associated last assistant response; tool
+cycles do not start new turns. The default is one turn. Tool output, injected
+skill/command text, and marked subagent records are omitted. A prompt waiting
+for a reply is printed as-is.
+An image/document-only prompt is shown as an attachment placeholder so it still
+starts its own turn; attachment contents are not rendered.
+
+The executable writes conversation text to stdout and skipped-record diagnostics
+to stderr. Exit codes: `0` for success/help, `1` for unreadable files or no
+main-agent turns, `2` for invalid command arguments. Use `--help` for usage.
+
+This first reader loads one file into memory. It does not discover sessions or
+reconstruct conversation branches. Leading assistant-only output is skipped
+with a diagnostic because it has no human prompt to start a turn. Use a main
+session transcript, not a subagent transcript or another provider's export.
+
+## Run the Python application
+
+```bash
+./threadhop
+./legacy/threadhop peek <session> --last 1
+```
+
+The launcher uses `uv` and its inline dependencies. Existing installed symlinks
+to the repository's `threadhop` path continue to resolve to the Python app.
+The application's existing user data location is unchanged.
+
+Run the legacy tests with:
+
+```bash
+uv run --with pytest --with rich --with textual --with watchdog --with pydantic \
+  python -m pytest -q legacy/tests
+```

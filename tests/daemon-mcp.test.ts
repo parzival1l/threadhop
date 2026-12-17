@@ -49,7 +49,7 @@ describe("MCP over the daemon", () => {
   it("lists the agent-facing tools only, with generated input schemas", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual([
-      "add_bookmark", "list_bookmarks", "list_sessions", "read_message", "read_session", "remove_bookmark", "search",
+      "add_bookmark", "list_bookmarks", "list_sessions", "read_session", "remove_bookmark", "search",
       "session_lineage",
     ]);
     const read = tools.find((tool) => tool.name === "read_session");
