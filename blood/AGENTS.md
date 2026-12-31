@@ -16,4 +16,4 @@ Blood package for the read-only session-search MCP server. `SPEC.md` is the cont
 - Golden end-to-end test: `python3 bench/golden_e2e.py [--bin target/threadhop]` generates a small golden HOME, runs the server against it (HOME, XDG_CACHE_HOME and XDG_DATA_HOME in a temp dir) and asserts every fact in `bench/golden.json` through MCP `tools/call`. It builds `target/threadhop` (release) when missing; rebuild after changing `src/`. Exits 1 on any failed fact.
 - End-to-end tests assert against `bench/golden.json` (fixed IDs, terms and positions; independent of `--seed`/`--events`). If you change golden content, regenerate it with the default `--end` and commit it.
 - When an adapter's reading of a format differs from `check_gen.py`'s reference reader, fix whichever one disagrees with the format research, and keep the two in step.
-- `bench/run_bench.py` is a stub until the server binary exists; see `bench/README.md`.
+- Benchmark: `python3 bench/run_bench.py --synthetic 300000` (or `--home DIR`); it uses `target/threadhop` and a temp cache dir. See `bench/README.md`.
