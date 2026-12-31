@@ -206,7 +206,7 @@ blood/bench/
 
 ## Build plan
 
-- [ ] 1. Foundation: package, model and addresses, index schema with incremental ingest, token splitting, Claude adapter, fixtures and tests. Defines the adapter interface that later steps implement.
+- [x] 1. Foundation: package, model and addresses, index schema with incremental ingest, token splitting, Claude adapter, fixtures and tests. Defines the adapter interface that later steps implement.
 - [ ] 2. Tools and server: `find`, `outline`, `read`, rendering with budgets and cut markers, MCP stdio server. End-to-end test that pipes JSON-RPC into the built binary. (Runs alongside steps 3 and 4.)
 - [ ] 3. Codex adapter with fixtures. (Parallel.)
 - [ ] 4. OpenCode adapter with fixtures. (Parallel.)
