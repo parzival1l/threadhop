@@ -1,0 +1,665 @@
+namespace threadhop.adapters.antigravity
+
+// Antigravity (Google's agent IDE and `agy` CLI) to events.
+//
+// Roots: `<base>/antigravity`, `<base>/antigravity-cli` and `<base>/antigravity-ide`, where
+// `<base>` is `~/.gemini`. `<base>/antigravity-backup` (the 2.0 install wizard's copy) is never
+// read. One source per conversation: `<root>/brain/<uuid>/.system_generated/logs/
+// transcript_full.jsonl`, or `transcript.jsonl` (fields cut at about 4 KB) when the full file is
+// missing. The protobuf stores (`conversations/*.db`, `*.pb`) and anything encrypted are not read.
+// When two roots hold the same conversation, the copy with the newest mtime wins.
+//
+// Lines are `{step_index, source, type, status, created_at, content, …}`:
+// - `USER_INPUT` from `USER_EXPLICIT` is a prompt: `<USER_REQUEST>` tags are removed, and
+//   `<ADDITIONAL_METADATA>` and `<USER_SETTINGS_CHANGE>` blocks are dropped.
+// - `PLANNER_RESPONSE`: `thinking` is thinking, `content` a reply, `tool_calls[]` tool calls.
+//   Each `args` value is a JSON-encoded string and is decoded. Calls have no ID in the JSONL, so
+//   each gets `s<step>.<k>`.
+// - `GENERIC` lines are tool results, matched to the open calls of the last planner step by
+//   position. The error flag is `status == "ERROR"` or a non-empty `error`.
+// - `ERROR_MESSAGE` is an error tool result: it answers the next open call, or stands alone
+//   (no call ID) when no call is open, so the error stays readable and searchable. A `GENERIC`
+//   line with no open call is kept the same way.
+// - `SYSTEM`/`SYSTEM_SDK` lines, `SYSTEM_MESSAGE` and `CHECKPOINT` are ignored.
+// - A `RUNNING` line is not indexed: reading stops before it until it turns `DONE` or `ERROR`.
+//
+// The file may be rewritten, not only appended. The cursor is the byte after the last line
+// consumed; the state remembers that line's step index, byte range and hash. A read first checks
+// that line: if it moved, changed, or a later line has a step index at or below it, the session
+// is reset and the whole file is read again, in `step_index` order.
+//
+// Metadata comes from `<root>/conversation_summaries.db` (opened read-only): title, working
+// directory (first `file://` workspace URI), last-modified time. Rows with `nesting_depth > 0`
+// or a parent conversation are subagents: their sources yield nothing. Without the database,
+// the title comes from `annotations/<uuid>.pbtxt` and the update time from the file's mtime.
+
+/// Subdirectories of the base root that hold history, in preference order for equal mtimes.
+pub const ROOT_DIRS: [str; 3] = ["antigravity", "antigravity-cli", "antigravity-ide"]
+
+/// Argument keys whose value names a file or directory.
+const PATH_KEYS: [str; 9] = ["Path", "AbsolutePath", "TargetFile", "File", "FilePath", "DirectoryPath", "SearchPath", "SearchDirectory", "AbsolutePathUri"]
+
+const READ_TOOLS: [str; 4] = ["read_file", "view_file", "view_file_outline", "view_code_item"]
+const WRITE_TOOLS: [str; 2] = ["write_file", "write_to_file"]
+const EDIT_TOOLS: [str; 3] = ["edit_file", "replace_file_content", "multi_replace_file_content"]
+
+pub fn discover(base: str) -> Vec<str> needs { std.sys.Fs } {
+    // conversation ID -> (path, mtime)
+    let best: Map<str, (str, i64)> = Map.new()
+    for sub in ROOT_DIRS {
+        let brain = std.path.join(std.path.join(base, sub), "brain")
+        let entries = try std.sys.Fs.list(brain)
+        let .Ok(list) = move entries else { continue }
+        for e in list {
+            if e.kind != .Dir { continue }
+            let logs = std.path.join(std.path.join(std.path.join(brain, e.name), ".system_generated"), "logs")
+            let found: Option<(str, i64)> = .None
+            for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+                let p = std.path.join(logs, name)
+                match try std.sys.Fs.stat(p) {
+                    .Ok(st) => if st.kind == .File { found = .Some((p, st.modified.ns)); break },
+                    .Err(_) => (),
+                }
+            }
+            let .Some(f) = found else { continue }
+            let keep = match best.get_view(e.name) {
+                .Some(old) => f.1 > old.1,
+                .None => true,
+            }
+            if keep { best.insert(e.name.clone(), f) }
+        }
+    }
+    let out: Vec<str> = []
+    for k in best.keys_view() {
+        if best.get_view(k) is .Some(v) { out.push(v.0.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// The conversation ID and root of a source path `<root>/brain/<id>/.system_generated/logs/<file>`.
+fn locate(path: str) -> (str, str) {
+    let logs = std.path.parent(path) ?? ""
+    let sysgen = std.path.parent(logs) ?? ""
+    let conv = std.path.parent(sysgen) ?? ""
+    let brain = std.path.parent(conv) ?? ""
+    let root = std.path.parent(brain) ?? ""
+    (threadhop.adapters.basename(conv), root)
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+/// What a read carries over to the next read of the same file.
+struct State {
+    /// Highest step index indexed, -1 before any.
+    last_step: i64
+    /// Byte range and hash of the last line consumed; the cursor is `fp_end`.
+    fp_start: u64
+    fp_end: u64
+    fp_hash: u64
+    /// IDs of the last planner step's calls that have no result yet, in order.
+    pending: Vec<str>
+    /// The file is not in step order: every read re-reads it whole.
+    unordered: bool
+}
+
+fn State.fresh() -> State {
+    State { last_step: -1, fp_start: 0, fp_end: 0, fp_hash: 0, pending: [], unordered: false }
+}
+
+fn State.decode(s: str) -> Option<State> {
+    let p = s.split("\t")
+    if p.len() != 7 || p[0] != "g1" { return .None }
+    let last = std.num.parse_i64(p[1]) ?? -2
+    let a = std.num.parse_u64(p[2]) ?? 0
+    let b = std.num.parse_u64(p[3]) ?? 0
+    let h = std.num.parse_u64(p[4]) ?? 0
+    if last < -1 { return .None }
+    let pending: Vec<str> = []
+    if !p[5].is_empty() { for id in p[5].split(",") { pending.push(id.clone()) } }
+    .Some(State { last_step: last, fp_start: a, fp_end: b, fp_hash: h, pending, unordered: p[6] == "u" })
+}
+
+fn State.encode(st: State) -> str {
+    let u = if st.unordered { "u" } else { "o" }
+    "g1\t${st.last_step}\t${st.fp_start}\t${st.fp_end}\t${st.fp_hash}\t${std.text.join(st.pending, ",")}\t${u}"
+}
+
+// ---------------------------------------------------------------------------
+// Read
+// ---------------------------------------------------------------------------
+
+pub fn read(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (sid, root) = locate(src.path)
+    let info = conversation_info(root, sid)
+    if info.subagent {
+        // A subagent's own conversation: nothing of it is indexed.
+        return threadhop.adapters.Batch { resets: [sid], cursor: src.size, state: src.state.clone() }
+    }
+    let meta = threadhop.adapters.SessionMeta { id: sid.clone(), cwd: info.cwd.clone(), title: info.title.clone(), updated_at: info.updated_at.clone() }
+    if meta.title.is_empty() { meta.title = annotation_title(root, sid) }
+    if meta.updated_at.is_empty() {
+        match try std.sys.Fs.stat(src.path) {
+            .Ok(st) => meta.updated_at = iso_from_ns(st.modified.ns),
+            .Err(_) => (),
+        }
+    }
+
+    let out = Out { sid: sid.clone(), events: [], skipped: 0, meta }
+    // Incremental read from the cursor, when the line before it is still the same.
+    if src.cursor > 0 && src.cursor <= src.size {
+        if State.decode(src.state) is .Some(st) {
+            if !st.unordered && st.fp_end == src.cursor && same_line(src.path, st) {
+                let bytes = read_complete(src.path, src.cursor, src.size)?
+                if bytes.len() == 0 || process_ordered(bytes.view_of(), src.cursor, mut st, mut out) {
+                    return out.batch(move [], st)
+                }
+                // A step at or below the cursor: the file was rewritten.
+                out.events.clear()
+                out.skipped = 0
+            }
+        }
+    }
+    // Whole file from the start; the session's stored events are replaced.
+    let bytes = read_complete(src.path, 0, src.size)?
+    let st = State.fresh()
+    if !process_ordered(bytes.view_of(), 0, mut st, mut out) {
+        out.events.clear()
+        out.skipped = 0
+        st = State.fresh()
+        process_sorted(bytes.view_of(), mut st, mut out)
+    }
+    out.batch(move [sid], st)
+}
+
+/// Events and metadata collected by one read.
+struct Out {
+    sid: str
+    events: Vec<threadhop.adapters.NewEvent>
+    skipped: u64
+    meta: threadhop.adapters.SessionMeta
+}
+
+fn Out.batch(o: Out, move resets: Vec<str>, st: State) -> threadhop.adapters.Batch {
+    threadhop.adapters.Batch {
+        sessions: [o.meta.clone()],
+        events: o.events.clone(),
+        resets,
+        cursor: st.fp_end,
+        state: st.encode(),
+        skipped: o.skipped,
+    }
+}
+
+/// The complete lines of `path` in `[from, size)`; a trailing line without "\n" is left out.
+fn read_complete(path: str, from: u64, size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.bytes.Bytes.new()
+    let at = from
+    loop {
+        let lines = threadhop.adapters.read_lines(path, at, size)?
+        if lines.end == at { break }
+        all.push_bytes(lines.bytes.view_of())
+        at = lines.end
+    }
+    all
+}
+
+/// Whether the line the state points at is still there with the same bytes.
+fn same_line(path: str, st: State) -> bool needs { std.sys.Fs } {
+    if st.fp_end <= st.fp_start { return st.fp_end == 0 }
+    let fd = match try std.sys.Fs.open(path, .Read) { .Ok(f) => f, .Err(_) => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.bytes.Bytes.new()
+    let n = match try std.sys.Fs.read_at(fd, st.fp_start, st.fp_end - st.fp_start, mut b) { .Ok(n) => n, .Err(_) => return false }
+    n == st.fp_end - st.fp_start && line_hash(b.view_of()) == st.fp_hash
+}
+
+fn line_hash(b: [u8]) -> u64 { std.hash.xxh64(b, 0) }
+
+@derive(Copy)
+/// One complete line: its byte range in the file and its parsed head.
+struct Line {
+    start: u64
+    end: u64
+    /// Step index, or -1 when the line is malformed or has none.
+    step: i64
+    running: bool
+}
+
+fn split_lines(b: [u8], base: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let a: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != '\n' { continue }
+        let line = b[a..i]
+        let head: (i64, bool) = match try line_head(line) { .Ok(h) => h, .Err(_) => (-1i64, false) }
+        out.push(Line { start: base + a, end: base + i + 1, step: head.0, running: head.1 })
+        a = i + 1
+    }
+    out
+}
+
+/// A line's step index (-1 when malformed or blank) and whether its status is RUNNING.
+fn line_head(line: [u8]) -> (i64, bool) fails { std.json.Bad } {
+    if is_blank(line) { return (-1, false) }
+    let c = std.json.Cursor.new(line)
+    let probe = c
+    probe.skip_value()?
+    if !is_blank(line[probe.offset()..line.len()]) || c.kind()? != .Object { return (-1, false) }
+    let .Some(v) = c.opt_field("step_index")? else { return (-1, false) }
+    if v.kind()? != .Number { return (-1, false) }
+    let step = v.as_i64()?
+    if step < 0 { return (-1, false) }
+    (step, str_field(c, "status")? == "RUNNING")
+}
+
+/// Handles the lines of `b` (starting at file offset `base`) in file order. Returns false, with
+/// `st` and `out` partly updated, when a step index is not above the previous one.
+fn process_ordered(b: [u8], base: u64, mut st: State, mut out: Out) -> bool {
+    for l in split_lines(b, base) {
+        let line = b[l.start - base..l.end - base]
+        if l.step < 0 {
+            if !is_blank(line) { out.skipped += 1 }
+        } else {
+            if l.step <= st.last_step { return false }
+            if l.running { return true }
+            handle_line(line, l.step, mut st, mut out)
+            st.last_step = l.step
+        }
+        st.fp_start = l.start
+        st.fp_end = l.end
+        st.fp_hash = line_hash(line)
+    }
+    true
+}
+
+/// Handles every line of the whole file `b` in step order (a later line wins for a repeated
+/// step), up to the first RUNNING step. Marks the state unordered so the next read is whole too.
+fn process_sorted(b: [u8], mut st: State, mut out: Out) {
+    let lines = split_lines(b, 0)
+    let order: Vec<(i64, u64)> = []
+    for i in 0..lines.len() {
+        if lines[i].step >= 0 { order.push((lines[i].step, i)) }
+        else if !is_blank(b[lines[i].start..lines[i].end]) { out.skipped += 1 }
+    }
+    order.sort()
+    for k in 0..order.len() {
+        if k + 1 < order.len() && order[k + 1].0 == order[k].0 { continue }
+        let l = lines[order[k].1]
+        if l.running { break }
+        let line = b[l.start..l.end]
+        handle_line(line, l.step, mut st, mut out)
+        st.last_step = l.step
+    }
+    st.unordered = true
+    // The cursor stays at a known point; the next read is whole anyway.
+    st.fp_start = 0
+    st.fp_end = b.len()
+    st.fp_hash = 0
+}
+
+fn is_blank(line: [u8]) -> bool {
+    for c in line {
+        if !(c == ' ' || c == '\t' || c == '\r' || c == '\n') { return false }
+    }
+    true
+}
+
+/// A string field, or "" when missing, null or not a string.
+fn str_field(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return "" }
+    if v.kind()? == .Str { v.as_str()? } else { "" }
+}
+
+fn handle_line(line: [u8], step: i64, mut st: State, mut out: Out) {
+    match try handle_record(line, step, mut st, mut out) {
+        .Ok(true) => (),
+        .Ok(false) => out.skipped += 1,
+        .Err(_) => out.skipped += 1,
+    }
+}
+
+/// Emits the events of one complete, valid line. False for an unknown record type.
+fn handle_record(line: [u8], step: i64, mut st: State, mut out: Out) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let ty = str_field(c, "type")?
+    let source = str_field(c, "source")?
+    let status = str_field(c, "status")?
+    let ts = normalize_ts(str_field(c, "created_at")?)
+    if ty == "CHECKPOINT" || ty == "SYSTEM_MESSAGE" || source == "SYSTEM" || source == "SYSTEM_SDK" { return true }
+    if ty != "USER_INPUT" && ty != "PLANNER_RESPONSE" && ty != "GENERIC" && ty != "ERROR_MESSAGE" { return false }
+    if !ts.is_empty() {
+        if out.meta.started_at.is_empty() { out.meta.started_at = ts.clone() }
+        if ts > out.meta.updated_at { out.meta.updated_at = ts.clone() }
+    }
+    let sid = out.sid.clone()
+    if ty == "USER_INPUT" {
+        if source != "USER_EXPLICIT" && !source.is_empty() { return true }
+        st.pending.clear()
+        let text = clean_prompt(str_field(c, "content")?)
+        if text.is_empty() {
+            if c.opt_field("media")? is .Some(m) {
+                if m.kind()? == .Array {
+                    let it = m
+                    if it.next_elem()? is .Some(_) { text = "[attachment]" }
+                }
+            }
+        }
+        if !text.is_empty() { out.events.push(threadhop.adapters.NewEvent { session: sid, kind: .Prompt, ts, text }) }
+        return true
+    }
+    if ty == "PLANNER_RESPONSE" {
+        st.pending.clear()
+        let thinking = str_field(c, "thinking")?.trim()
+        if !thinking.is_empty() { out.events.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .Thinking, ts: ts.clone(), text: thinking }) }
+        let reply = str_field(c, "content")?.trim()
+        if !reply.is_empty() { out.events.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .Reply, ts: ts.clone(), text: reply }) }
+        if c.opt_field("tool_calls")? is .Some(calls) {
+            if calls.kind()? == .Array {
+                let it = calls
+                let k: u64 = 0
+                while it.next_elem()? is .Some(call) {
+                    if call.kind()? != .Object { continue }
+                    let id = "s${step}.${k}"
+                    k += 1
+                    out.events.push(tool_call(call, sid, ts, id)?)
+                    st.pending.push(id)
+                }
+            }
+        }
+        return true
+    }
+    // GENERIC or ERROR_MESSAGE: a tool result.
+    let content = str_field(c, "content")?
+    let err = str_field(c, "error")?.trim()
+    let text = content.trim()
+    if !err.is_empty() && !text.contains(err) {
+        text = if text.is_empty() { err.clone() } else { "${text}\n${err}" }
+    }
+    let call_id: str = ""
+    if !st.pending.is_empty() { call_id = st.pending.remove(0) ?? "" }
+    out.events.push(threadhop.adapters.NewEvent {
+        session: sid,
+        kind: .ToolResult,
+        ts,
+        is_error: ty == "ERROR_MESSAGE" || status == "ERROR" || !err.is_empty(),
+        call_id,
+        text,
+    })
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Prompts and tool calls
+// ---------------------------------------------------------------------------
+
+/// A USER_INPUT's text without the request tags and the harness metadata blocks.
+pub fn clean_prompt(text: str) -> str {
+    let t = threadhop.adapters.claude.strip_tag(text, "ADDITIONAL_METADATA")
+    t = threadhop.adapters.claude.strip_tag(t, "USER_SETTINGS_CHANGE")
+    let open = "<USER_REQUEST>"
+    let close = "</USER_REQUEST>"
+    let .Ok(s) = try t.find(open) else { return t.replace(close, "").trim() }
+    let e = t.find_from(close, s + open.len()) ?? t.len()
+    let before = t[0..s].trim().clone()
+    let body = t[s + open.len()..e].trim().clone()
+    let tail: str = t[std.num.min(e + close.len(), t.len())..t.len()].clone()
+    let rest = tail.replace(open, "").replace(close, "")
+    let after = rest.trim().clone()
+    let parts: Vec<str> = []
+    if !before.is_empty() { parts.push(before) }
+    if !body.is_empty() { parts.push(body) }
+    if !after.is_empty() { parts.push(after) }
+    std.text.join(parts, "\n\n")
+}
+
+/// `args` with every JSON-encoded string value decoded, as a JSON object.
+fn decode_args(args: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str("{").view_of())
+    let it = args
+    let first = true
+    while it.next_field()? is .Some(f) {
+        if !first { out.push_bytes(std.bytes.of_str(",").view_of()) }
+        first = false
+        out.push_bytes(std.bytes.of_str("\"").view_of())
+        out.push_bytes(f.key_raw)
+        out.push_bytes(std.bytes.of_str("\":").view_of())
+        let v = f.value
+        if v.kind()? == .Str {
+            let s = v.as_str()?
+            if is_json(s) { out.push_bytes(std.bytes.of_str(s.trim()).view_of()) } else { std.json.push_str(mut out, s) }
+        } else {
+            out.push_bytes(v.raw()?)
+        }
+    }
+    out.push_bytes(std.bytes.of_str("}").view_of())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether `s` is exactly one JSON value.
+fn is_json(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    if is_blank(v) { return false }
+    let c = std.json.Cursor.new(v)
+    match try c.skip_value() {
+        .Ok(_) => is_blank(v[c.offset()..v.len()]),
+        .Err(_) => false,
+    }
+}
+
+fn tool_call(call: std.json.Cursor, sid: str, ts: str, id: str) -> threadhop.adapters.NewEvent fails { std.json.Bad } {
+    let name = str_field(call, "name")?
+    let tool = if name.is_empty() { "Unknown" } else { name }
+    let input: str = "{}"
+    if call.opt_field("args")? is .Some(args) {
+        if args.kind()? == .Object { input = decode_args(args)? }
+    }
+    let ib = std.bytes.of_str(input)
+    let ic = std.json.Cursor.new(ib.view_of())
+    threadhop.adapters.NewEvent {
+        session: sid.clone(),
+        kind: .ToolCall,
+        ts: ts.clone(),
+        tool: tool.clone(),
+        paths: tool_paths(tool, ic)?,
+        call_id: id.clone(),
+        text: "${abbreviate(tool, ic)?}\n${input}",
+    }
+}
+
+fn is_in(name: str, set: [str]) -> bool {
+    for s in set { if s == name { return true } }
+    false
+}
+
+fn strip_file_uri(p: str) -> str {
+    if !p.starts_with("file://") { return p.clone() }
+    let rest = p[7..p.len()].clone()
+    // `file://host/path`: drop the host.
+    let slash = if rest.starts_with("/") { 0 } else { std.text.find(rest, "/") ?? rest.len() }
+    let path = rest[slash..rest.len()].clone()
+    let decoded: str = ""
+    match try std.url.decode_segment(path, mut decoded) {
+        .Ok(_) => decoded,
+        .Err(_) => path,
+    }
+}
+
+/// The first path-like argument, without a `file://` prefix.
+fn first_path(input: std.json.Cursor) -> str fails { std.json.Bad } {
+    for k in PATH_KEYS {
+        let p = str_field(input, k)?
+        if !p.is_empty() { return strip_file_uri(p) }
+    }
+    ""
+}
+
+fn base_or(path: str, fallback: str) -> str {
+    if path.is_empty() { fallback } else { threadhop.adapters.basename(path) }
+}
+
+pub fn abbreviate(tool: str, input: std.json.Cursor) -> str fails { std.json.Bad } {
+    if tool == "run_command" {
+        let cmd = threadhop.model.first_line(str_field(input, "CommandLine")?.trim())
+        return if cmd.is_empty() { "$ command" } else { threadhop.model.clip("$ ${cmd}", 160) }
+    }
+    if is_in(tool, READ_TOOLS) { return "Reading ${base_or(first_path(input)?, "file")}" }
+    if is_in(tool, WRITE_TOOLS) { return "Writing ${base_or(first_path(input)?, "file")}" }
+    if is_in(tool, EDIT_TOOLS) { return "Editing ${base_or(first_path(input)?, "file")}" }
+    let summary = threadhop.model.first_line(str_field(input, "toolSummary")?.trim())
+    if !summary.is_empty() { return threadhop.model.clip("${tool}: ${summary}", 160) }
+    tool.clone()
+}
+
+pub fn tool_paths(tool: str, input: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    for k in PATH_KEYS {
+        let p = strip_file_uri(str_field(input, k)?)
+        if !p.is_empty() && !out.contains(p) { out.push(p) }
+    }
+    if tool == "run_command" {
+        for p in threadhop.adapters.claude.command_paths(str_field(input, "CommandLine")?) {
+            if !out.contains(p) { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Metadata
+// ---------------------------------------------------------------------------
+
+struct Info {
+    subagent: bool
+    title: str
+    cwd: str
+    updated_at: str
+}
+
+/// The conversation's row in `<root>/conversation_summaries.db`, or empty when the database or
+/// the row is missing or cannot be read.
+fn conversation_info(root: str, sid: str) -> Info needs { std.sys.Fs } {
+    let none = Info { subagent: false, title: "", cwd: "", updated_at: "" }
+    let path = std.path.join(root, "conversation_summaries.db")
+    let exists = match try std.sys.Fs.stat(path) { .Ok(_) => true, .Err(_) => false }
+    if !exists { return none }
+    match try query_info(path, sid) {
+        .Ok(.Some(i)) => i,
+        .Ok(.None) => none,
+        .Err(_) => none,
+    }
+}
+
+fn query_info(path: str, sid: str) -> Option<Info> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query_params(
+        "SELECT title, workspace_uris, last_modified_time, nesting_depth, parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?",
+        [bsqlite.OwnedVal.text(sid)],
+    )?
+    if rs.len() == 0 { return .None }
+    .Some(Info {
+        subagent: cell_i64(rs, 0, 3) > 0 || !cell_str(rs, 0, 4).is_empty(),
+        title: cell_str(rs, 0, 0).trim(),
+        cwd: first_workspace(cell_str(rs, 0, 1)),
+        updated_at: normalize_ts(cell_str(rs, 0, 2).replace(" ", "T")),
+    })
+}
+
+fn cell_i64(rs: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    if rs.cell(r, c) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+fn cell_str(rs: bsqlite.RowSet, r: u64, c: u64) -> str {
+    if rs.cell(r, c) is .Some(v) {
+        match v {
+            .Text(b) => std.text.from_utf8_lossy(b.view_of()),
+            _ => "",
+        }
+    } else { "" }
+}
+
+/// The path of the first `file://` URI in a JSON array of workspace URIs.
+fn first_workspace(uris: str) -> str {
+    let b = std.bytes.of_str(uris)
+    let found = try first_file_uri(b.view_of())
+    match found { .Ok(s) => s, .Err(_) => "" }
+}
+
+fn first_file_uri(b: [u8]) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(b)
+    if c.kind()? != .Array { return "" }
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        if e.kind()? != .Str { continue }
+        let u = e.as_str()?
+        if u.starts_with("file://") { return strip_file_uri(u) }
+    }
+    ""
+}
+
+/// The `title:` of `<root>/annotations/<id>.pbtxt` (protobuf text format), or "".
+fn annotation_title(root: str, sid: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(root, "annotations"), "${sid}.pbtxt")
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for l in text.lines() {
+        let t = l.trim()
+        if !t.starts_with("title:") { continue }
+        let v = t[6..t.len()].trim()
+        if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { return unescape_pbtxt(v[1..v.len() - 1]).trim() }
+    }
+    ""
+}
+
+/// Undoes protobuf text-format string escapes (`\"`, `\\`, `\n`, `\t`, octal `\NNN`).
+fn unescape_pbtxt(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c != '\\' || i + 1 >= n { out.push_byte(c); i += 1; continue }
+        let d = s.byte(i + 1)
+        if d >= '0' && d <= '7' {
+            let v: u64 = 0
+            let j = i + 1
+            while j < n && j < i + 4 && s.byte(j) >= '0' && s.byte(j) <= '7' {
+                v = v * 8 + (s.byte(j) - '0').to_u64()
+                j += 1
+            }
+            out.push_byte((v & 0xff).to_u8())
+            i = j
+            continue
+        }
+        if d == 'n' { out.push_byte('\n') } else if d == 't' { out.push_byte('\t') } else if d == 'r' { out.push_byte('\r') } else { out.push_byte(d) }
+        i += 2
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps
+// ---------------------------------------------------------------------------
+
+/// An RFC 3339 time as `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC, or "" when it does not parse or is
+/// a zero sentinel (`0001-01-01…`).
+pub fn normalize_ts(s: str) -> str {
+    if s.is_empty() { return "" }
+    match try std.time.parse_rfc3339(s) {
+        .Ok(t) => iso_from_ns(t.ns),
+        .Err(_) => "",
+    }
+}
+
+fn iso_from_ns(ns: i64) -> str {
+    if ns <= 0 { return "" }
+    let secs = ns / 1000000000
+    let ms = (ns - secs * 1000000000) / 1000000
+    let base = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1000000000 })
+    let pad = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
+    "${base[0..base.len() - 1]}.${pad}${ms}Z"
+}
