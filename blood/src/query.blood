@@ -1,0 +1,282 @@
+namespace threadhop.index
+
+// Read-side queries for the tools: opening the cache read-only, the writer lock, session
+// lookup and short addresses, event spans, the session list and the per-term FTS scoring
+// behind `find`. It shares `threadhop.index` with index.blood so it can use the cache's
+// connection and row helpers without widening their visibility.
+
+/// Opens an existing cache read-only, for a server that does not hold the writer lock.
+/// Fails with `Mismatch` when the cache was built by another schema version.
+pub fn Index.open_reader(path: str) -> Index needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    let version = match try db.query("PRAGMA user_version") {
+        .Ok(rs) => cell_i64(rs, 0, 0),
+        .Err(e) => { bsqlite.Database.close(move db); fail e }
+    }
+    if version != SCHEMA_VERSION {
+        bsqlite.Database.close(move db)
+        fail bsqlite.Error.Mismatch
+    }
+    Index { db }
+}
+
+/// Held by the one server process that may write the cache. It is a tiny SQLite file next
+/// to the cache, held with an exclusive lease until `release` or process exit, so a second
+/// server sees it busy and serves read-only instead of ingesting the same bytes again.
+pub linear struct WriterLock {
+    db: bsqlite.Database
+}
+
+/// Takes the writer lock in `dir`, or `.None` when another process holds it.
+pub fn WriterLock.acquire(dir: str) -> Option<WriterLock> needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let db = match try bsqlite.Database.open_writer("${dir}/writer.lock", dir) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    match try db.exec("PRAGMA locking_mode=EXCLUSIVE; CREATE TABLE IF NOT EXISTS holder(x INTEGER PRIMARY KEY); INSERT OR REPLACE INTO holder VALUES (1);") {
+        .Ok(_) => .Some(WriterLock { db }),
+        .Err(_) => { bsqlite.Database.close(move db); .None }
+    }
+}
+
+pub fn WriterLock.release(move l: WriterLock) needs { std.sys.Fs } {
+    let WriterLock { db } = move l
+    bsqlite.Database.close(move db)
+}
+
+// ---------------------------------------------------------------------------
+// Sessions and short addresses
+// ---------------------------------------------------------------------------
+
+/// Session addresses show at least this many characters of the ID.
+pub const SHORT_MIN: u64 = 8
+
+const SESSION_COLUMNS: str = "id, harness, source_path, cwd, title, started_at, updated_at, turn_count"
+
+fn session_row(rs: bsqlite.RowSet, r: u64) -> threadhop.model.Session {
+    threadhop.model.Session {
+        id: cell_str(rs, r, 0),
+        harness: threadhop.model.Harness.parse(cell_str(rs, r, 1)) ?? .Claude,
+        source_path: cell_str(rs, r, 2),
+        cwd: cell_str(rs, r, 3),
+        title: cell_str(rs, r, 4),
+        started_at: cell_str(rs, r, 5),
+        updated_at: cell_str(rs, r, 6),
+        turn_count: cell_i64(rs, r, 7).to_u64(),
+    }
+}
+
+fn common_prefix(a: str, b: str) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a.byte(i) == b.byte(i) { i += 1 }
+    i
+}
+
+/// The shortest prefix of `id`, at least `SHORT_MIN` characters, that no other session shares.
+pub fn Index.short_id(mut ix: Index, id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = std.num.min(SHORT_MIN, id.len())
+    let prev = ix.db.query_params("SELECT id FROM sessions WHERE id < ? ORDER BY id DESC LIMIT 1", [text(id)])?
+    if prev.len() > 0 { n = std.num.max(n, common_prefix(id, cell_str(prev, 0, 0)) + 1) }
+    let next = ix.db.query_params("SELECT id FROM sessions WHERE id > ? ORDER BY id LIMIT 1", [text(id)])?
+    if next.len() > 0 { n = std.num.max(n, common_prefix(id, cell_str(next, 0, 0)) + 1) }
+    n = std.num.min(n, id.len())
+    while n < id.len() && !id.is_char_boundary(n) { n += 1 }
+    id[0..n].clone()
+}
+
+/// One line naming a session for error messages and lists.
+pub fn Index.session_label(mut ix: Index, s: threadhop.model.Session) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let title = if s.title.is_empty() { ix.first_prompt(s.id)? } else { s.title.clone() }
+    let short = ix.short_id(s.id)?
+    "${short}  ${s.harness.name()}  ${threadhop.adapters.basename(s.cwd)}  \"${threadhop.model.clip(threadhop.model.first_line(title), 60)}\""
+}
+
+/// The session a prefix names. Fails with the nearest session when none matches and with
+/// the matching sessions when several do (an exact ID always wins).
+pub fn Index.resolve_session(mut ix: Index, prefix: str) -> threadhop.model.Session needs { std.sys.Fs } fails { bsqlite.Error, threadhop.model.AddressError } {
+    let rs = ix.db.query_params(
+        "SELECT ${SESSION_COLUMNS} FROM sessions WHERE substr(id, 1, ?) = ? ORDER BY updated_at DESC, id LIMIT 11",
+        [int(prefix.len()), text(prefix)],
+    )?
+    if rs.len() == 1 { return session_row(rs, 0) }
+    for r in 0..rs.len() { if cell_str(rs, r, 0) == prefix { return session_row(rs, r) } }
+    if rs.len() == 0 {
+        let all = ix.db.query("SELECT ${SESSION_COLUMNS} FROM sessions ORDER BY updated_at DESC, id")?
+        if all.len() == 0 { fail threadhop.model.AddressError { message: "unknown session \"${prefix}\": no sessions are indexed yet" } }
+        let best: u64 = 0
+        let best_len: u64 = 0
+        for r in 0..all.len() {
+            let l = common_prefix(prefix, cell_str(all, r, 0))
+            if l > best_len { best = r; best_len = l }
+        }
+        let label = ix.session_label(session_row(all, best))?
+        fail threadhop.model.AddressError { message: "unknown session \"${prefix}\"; nearest: ${label}. List sessions with outline." }
+    }
+    let lines: Vec<str> = ["session prefix \"${prefix}\" matches more than one session; use one of these addresses:"]
+    let shown = std.num.min(rs.len(), 10)
+    for r in 0..shown { lines.push("  ${ix.session_label(session_row(rs, r))?}") }
+    if rs.len() > shown { lines.push("  …and more") }
+    fail threadhop.model.AddressError { message: std.text.join(lines, "\n") }
+}
+
+/// The text of a session's first prompt (its first 300 bytes), or "".
+pub fn Index.first_prompt(mut ix: Index, session: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query_params("SELECT substr(text, 1, 300) FROM events WHERE session_id = ? AND turn = 1 AND n = 1", [text(session)])?
+    if rs.len() == 0 { "" } else { cell_str(rs, 0, 0) }
+}
+
+/// Sessions newest first, filtered by working-directory substring, harness name and
+/// `updated_at >= since`; empty filters match everything. Also returns how many match.
+pub fn Index.list_sessions(mut ix: Index, project: str, harness: str, since: str, limit: u64) -> (Vec<threadhop.model.Session>, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let w: str = ""
+    let ps: Vec<bsqlite.OwnedVal> = []
+    if !project.is_empty() { w.push(" AND instr(cwd, ?) > 0"); ps.push(text(project)) }
+    if !harness.is_empty() { w.push(" AND harness = ?"); ps.push(text(harness)) }
+    if !since.is_empty() { w.push(" AND updated_at >= ?"); ps.push(text(since)) }
+    let total = cell_i64(ix.db.query_params("SELECT count(*) FROM sessions WHERE 1 = 1${w}", ps.view_of())?, 0, 0).to_u64()
+    ps.push(int(limit))
+    let rs = ix.db.query_params("SELECT ${SESSION_COLUMNS} FROM sessions WHERE 1 = 1${w} ORDER BY updated_at DESC, id LIMIT ?", ps.view_of())?
+    let out: Vec<threadhop.model.Session> = []
+    for r in 0..rs.len() { out.push(session_row(rs, r)) }
+    (out, total)
+}
+
+// ---------------------------------------------------------------------------
+// Turns and events
+// ---------------------------------------------------------------------------
+
+/// Turns `from` to `to` of a session, in order.
+pub fn Index.turns_range(mut ix: Index, session: str, from: u64, to: u64) -> Vec<threadhop.model.Turn> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query_params("SELECT session_id, n, started_at, outline_line FROM turns WHERE session_id = ? AND n >= ? AND n <= ? ORDER BY n", [text(session), int(from), int(to)])?
+    let out: Vec<threadhop.model.Turn> = []
+    for r in 0..rs.len() {
+        out.push(threadhop.model.Turn { session: cell_str(rs, r, 0), n: cell_i64(rs, r, 1).to_u64(), started_at: cell_str(rs, r, 2), outline_line: cell_str(rs, r, 3) })
+    }
+    out
+}
+
+/// Events from event `n` of `turn` through the end of turn `to`, in order.
+pub fn Index.events_span(mut ix: Index, session: str, turn: u64, n: u64, to: u64) -> Vec<threadhop.model.Event> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query_params(
+        "SELECT ${EVENT_COLUMNS} FROM events WHERE session_id = ? AND turn >= ? AND turn <= ? AND (turn > ? OR n >= ?) ORDER BY turn, n",
+        [text(session), int(turn), int(to), int(turn), int(n)],
+    )?
+    let out: Vec<threadhop.model.Event> = []
+    for r in 0..rs.len() { out.push(event_row(rs, r)) }
+    out
+}
+
+/// The number of events in a turn (0 when the turn does not exist).
+pub fn Index.event_count(mut ix: Index, session: str, turn: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query_params("SELECT coalesce(max(n), 0) FROM events WHERE session_id = ? AND turn = ?", [text(session), int(turn)])?
+    cell_i64(rs, 0, 0).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// find
+// ---------------------------------------------------------------------------
+
+/// SQL filters for `find`. Empty fields match everything.
+pub struct EventFilter {
+    /// Session ID prefix.
+    pub session: str = ""
+    /// Substring of the session's working directory.
+    pub project: str = ""
+    pub harness: str = ""
+    pub kinds: Vec<str> = []
+    /// Tool name, compared case-insensitively.
+    pub tool: str = ""
+    /// Substring of a path a tool call named.
+    pub path: str = ""
+    /// ISO timestamp: only events at or after it.
+    pub since: str = ""
+}
+
+pub fn EventFilter.is_empty(f: EventFilter) -> bool {
+    f.session.is_empty() && f.project.is_empty() && f.harness.is_empty() && f.kinds.is_empty() && f.tool.is_empty() && f.path.is_empty() && f.since.is_empty()
+}
+
+/// `" AND ..."` clauses over `e` (events) and `s` (sessions), appended to `ps`.
+fn filter_sql(f: EventFilter, mut ps: Vec<bsqlite.OwnedVal>) -> str {
+    let w: str = ""
+    if !f.session.is_empty() { w.push(" AND substr(e.session_id, 1, ?) = ?"); ps.push(int(f.session.len())); ps.push(text(f.session)) }
+    if !f.project.is_empty() { w.push(" AND instr(s.cwd, ?) > 0"); ps.push(text(f.project)) }
+    if !f.harness.is_empty() { w.push(" AND s.harness = ?"); ps.push(text(f.harness)) }
+    if !f.kinds.is_empty() {
+        let marks: Vec<str> = []
+        for k in f.kinds { marks.push("?"); ps.push(text(k)) }
+        w.push(" AND e.kind IN (${std.text.join(marks, ", ")})")
+    }
+    if !f.tool.is_empty() { w.push(" AND lower(e.tool) = lower(?)"); ps.push(text(f.tool)) }
+    if !f.path.is_empty() { w.push(" AND instr(e.paths, ?) > 0"); ps.push(text(f.path)) }
+    if !f.since.is_empty() { w.push(" AND e.ts >= ?"); ps.push(text(f.since)) }
+    w
+}
+
+@derive(Copy)
+pub struct Scored {
+    pub rowid: i64
+    /// Negated BM25: higher is better.
+    pub score: f64
+}
+
+/// Events matching the FTS5 expression `expr` and `f`, best BM25 first, at most `cap`.
+pub fn Index.match_scores(mut ix: Index, expr: str, f: EventFilter, cap: u64) -> Vec<Scored> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ps: Vec<bsqlite.OwnedVal> = [text(expr)]
+    let w = filter_sql(f, mut ps)
+    ps.push(int(cap))
+    let rs = ix.db.query_params(
+        "SELECT events_fts.rowid, bm25(events_fts) FROM events_fts JOIN events e ON e.rowid = events_fts.rowid JOIN sessions s ON s.id = e.session_id WHERE events_fts MATCH ?${w} ORDER BY bm25(events_fts) LIMIT ?",
+        ps.view_of(),
+    )?
+    let out: Vec<Scored> = []
+    for r in 0..rs.len() {
+        let bm: f64 = if rs.cell(r, 1) is .Some(v) {
+            match v { .Real(x) => x, .Int(i) => i.to_f64(), _ => 0.0 }
+        } else { 0.0 }
+        out.push(Scored { rowid: cell_i64(rs, r, 0), score: 0.0 - bm })
+    }
+    out
+}
+
+/// An event with its session's working directory and harness.
+pub struct Hit {
+    pub event: threadhop.model.Event
+    pub cwd: str
+    pub harness: str
+}
+
+const HIT_COLUMNS: str = "e.session_id, e.turn, e.n, e.kind, e.ts, e.tool, e.paths, e.is_error, e.call_id, e.text, e.rowid, s.cwd, s.harness"
+
+fn hit_row(rs: bsqlite.RowSet, r: u64) -> Hit {
+    Hit { event: event_row(rs, r), cwd: cell_str(rs, r, 11), harness: cell_str(rs, r, 12) }
+}
+
+/// The events with these row IDs, in the order given.
+pub fn Index.hits(mut ix: Index, rowids: [i64]) -> Vec<Hit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if rowids.is_empty() { return [] }
+    let marks: Vec<str> = []
+    let ps: Vec<bsqlite.OwnedVal> = []
+    for id in rowids { marks.push("?"); ps.push(bsqlite.OwnedVal.Int(id)) }
+    let rs = ix.db.query_params("SELECT ${HIT_COLUMNS} FROM events e JOIN sessions s ON s.id = e.session_id WHERE e.rowid IN (${std.text.join(marks, ", ")})", ps.view_of())?
+    let by_id: Map<i64, u64> = Map.new()
+    for r in 0..rs.len() { by_id.insert(cell_i64(rs, r, 10), r) }
+    let out: Vec<Hit> = []
+    for id in rowids {
+        if by_id.lookup(id) is .Some(r) { out.push(hit_row(rs, r)) }
+    }
+    out
+}
+
+/// Events matching `f`, newest first.
+pub fn Index.recent_hits(mut ix: Index, f: EventFilter, limit: u64) -> Vec<Hit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ps: Vec<bsqlite.OwnedVal> = []
+    let w = filter_sql(f, mut ps)
+    ps.push(int(limit))
+    let rs = ix.db.query_params("SELECT ${HIT_COLUMNS} FROM events e JOIN sessions s ON s.id = e.session_id WHERE 1 = 1${w} ORDER BY e.ts DESC, e.rowid DESC LIMIT ?", ps.view_of())?
+    let out: Vec<Hit> = []
+    for r in 0..rs.len() { out.push(hit_row(rs, r)) }
+    out
+}
