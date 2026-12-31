@@ -154,6 +154,7 @@ The tokenizer must split code text the way people search it: `parseByteRange` al
 - **Claude Code**: `~/.claude/projects/**/*.jsonl`. Merge assistant lines by `message.id`. User lines with `toolUseResult` or `tool_result` blocks are tool results, not prompts. Skip `isSidechain` lines and subagent files. Logic to mirror: `threadhop_core/indexer.py` on `main` and `src/claude-transcript.ts` on `migration/typescript`.
 - **Codex**: `~/.codex/sessions/**/rollout-*.jsonl`. Response items and event records can describe the same content; pick one family per version instead of deduplicating text.
 - **OpenCode**: its v2 SQLite store, opened read-only, with an incremental cursor on message sequence. Messages can be updated after they are written, so re-read sessions whose `updated_at` moved.
+- **Antigravity**: Google's agent IDE. Storage location and format are being researched; the adapter reads whatever parts are not opaque.
 - **Cursor**: research only in v1.
 
 `docs/research/2026-09-20-transcript-model-research.md` on `migration/typescript` holds the format research. Tests use small sanitized fixtures and temporary paths, never real history.
@@ -209,5 +210,6 @@ blood/bench/
 - [ ] 2. Tools and server: `find`, `outline`, `read`, rendering with budgets and cut markers, MCP stdio server. End-to-end test that pipes JSON-RPC into the built binary. (Runs alongside steps 3 and 4.)
 - [ ] 3. Codex adapter with fixtures. (Parallel.)
 - [ ] 4. OpenCode adapter with fixtures. (Parallel.)
-- [ ] 5. Benchmark: synthetic generator, measurements against the targets, and a one-line command to run it on a real Mac.
-- [ ] 6. Cursor research: where it stores chats and whether an adapter is feasible.
+- [ ] 5. Antigravity adapter with fixtures, once its storage research lands. (Parallel.)
+- [ ] 6. Synthetic history: a generator that writes realistic on-disk history for Claude Code, Codex, OpenCode and Antigravity into a temporary home, at sizes from a few sessions to 300,000 events. End-to-end tests and the benchmark run against it, and a one-line command runs the same benchmark on a real Mac.
+- [ ] 7. Cursor research: where it stores chats and whether an adapter is feasible.
