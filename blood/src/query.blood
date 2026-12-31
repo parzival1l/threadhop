@@ -198,6 +198,9 @@ pub fn EventFilter.is_empty(f: EventFilter) -> bool {
     f.session.is_empty() && f.project.is_empty() && f.harness.is_empty() && f.kinds.is_empty() && f.tool.is_empty() && f.path.is_empty() && f.since.is_empty()
 }
 
+/// Whether a filter reads the session row (`s`), not just the event (`e`).
+fn EventFilter.needs_session(f: EventFilter) -> bool { !f.project.is_empty() || !f.harness.is_empty() }
+
 /// `" AND ..."` clauses over `e` (events) and `s` (sessions), appended to `ps`.
 fn filter_sql(f: EventFilter, mut ps: Vec<bsqlite.OwnedVal>) -> str {
     let w: str = ""
@@ -227,8 +230,11 @@ pub fn Index.match_scores(mut ix: Index, expr: str, f: EventFilter, cap: u64) ->
     let ps: Vec<bsqlite.OwnedVal> = [text(expr)]
     let w = filter_sql(f, mut ps)
     ps.push(int(cap))
+    // Every FTS row has its event and session, so the joins only serve filters; bsqlite
+    // pays a row lookup per match for each join, which dominates common terms.
+    let joins = if f.needs_session() { " JOIN events e ON e.rowid = events_fts.rowid JOIN sessions s ON s.id = e.session_id" } else if !f.is_empty() { " JOIN events e ON e.rowid = events_fts.rowid" } else { "" }
     let rs = ix.db.query_params(
-        "SELECT events_fts.rowid, bm25(events_fts) FROM events_fts JOIN events e ON e.rowid = events_fts.rowid JOIN sessions s ON s.id = e.session_id WHERE events_fts MATCH ?${w} ORDER BY bm25(events_fts) LIMIT ?",
+        "SELECT events_fts.rowid, bm25(events_fts) FROM events_fts${joins} WHERE events_fts MATCH ?${w} ORDER BY bm25(events_fts) LIMIT ?",
         ps.view_of(),
     )?
     let out: Vec<Scored> = []
@@ -248,7 +254,9 @@ pub struct Hit {
     pub harness: str
 }
 
-const HIT_COLUMNS: str = "e.session_id, e.turn, e.n, e.kind, e.ts, e.tool, e.paths, e.is_error, e.call_id, e.text, e.rowid, s.cwd, s.harness"
+// The session columns come from per-row subqueries: bsqlite plans `rowid IN (...)` joined
+// to `sessions` as a scan of every event, a per-row lookup is a seek.
+const HIT_COLUMNS: str = "e.session_id, e.turn, e.n, e.kind, e.ts, e.tool, e.paths, e.is_error, e.call_id, e.text, e.rowid, (SELECT cwd FROM sessions WHERE id = e.session_id), (SELECT harness FROM sessions WHERE id = e.session_id)"
 
 fn hit_row(rs: bsqlite.RowSet, r: u64) -> Hit {
     Hit { event: event_row(rs, r), cwd: cell_str(rs, r, 11), harness: cell_str(rs, r, 12) }
@@ -260,7 +268,7 @@ pub fn Index.hits(mut ix: Index, rowids: [i64]) -> Vec<Hit> needs { std.sys.Fs }
     let marks: Vec<str> = []
     let ps: Vec<bsqlite.OwnedVal> = []
     for id in rowids { marks.push("?"); ps.push(bsqlite.OwnedVal.Int(id)) }
-    let rs = ix.db.query_params("SELECT ${HIT_COLUMNS} FROM events e JOIN sessions s ON s.id = e.session_id WHERE e.rowid IN (${std.text.join(marks, ", ")})", ps.view_of())?
+    let rs = ix.db.query_params("SELECT ${HIT_COLUMNS} FROM events e WHERE e.rowid IN (${std.text.join(marks, ", ")})", ps.view_of())?
     let by_id: Map<i64, u64> = Map.new()
     for r in 0..rs.len() { by_id.insert(cell_i64(rs, r, 10), r) }
     let out: Vec<Hit> = []
@@ -275,7 +283,8 @@ pub fn Index.recent_hits(mut ix: Index, f: EventFilter, limit: u64) -> Vec<Hit> 
     let ps: Vec<bsqlite.OwnedVal> = []
     let w = filter_sql(f, mut ps)
     ps.push(int(limit))
-    let rs = ix.db.query_params("SELECT ${HIT_COLUMNS} FROM events e JOIN sessions s ON s.id = e.session_id WHERE 1 = 1${w} ORDER BY e.ts DESC, e.rowid DESC LIMIT ?", ps.view_of())?
+    let join = if f.needs_session() { " JOIN sessions s ON s.id = e.session_id" } else { "" }
+    let rs = ix.db.query_params("SELECT ${HIT_COLUMNS} FROM events e${join} WHERE 1 = 1${w} ORDER BY e.ts DESC, e.rowid DESC LIMIT ?", ps.view_of())?
     let out: Vec<Hit> = []
     for r in 0..rs.len() { out.push(hit_row(rs, r)) }
     out
