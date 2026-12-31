@@ -2,15 +2,20 @@ namespace threadhop.index
 
 // The rebuildable cache: schema, incremental ingest, freshness and basic queries.
 //
+// Addresses are unique by construction (ingest numbers each event from its session's tail,
+// under the writer lock), so `events_addr` is a plain index: a UNIQUE check costs bsqlite
+// about as much again as the insert itself.
+//
 // Ingest per source: stat (size, mtime, inode). Unchanged: nothing to do. Shrunk or new
 // inode: drop the source's sessions and read again from cursor 0. Otherwise the adapter
 // reads from the stored cursor (JSONL: the byte after the last complete line, so a partial
-// last line waits for the next call). Each batch commits in one transaction together with
-// the source's new cursor, so a crash never leaves events without their position.
+// last line waits for the next call). A source's batches apply in one savepoint together
+// with its new cursor, and sources commit in groups (see `Group`), so a crash never leaves
+// events without their position.
 
 /// Bump when the schema, `threadhop.tokens` or the stored outline lines change: an old cache is
 /// deleted and rebuilt.
-pub const SCHEMA_VERSION: i64 = 2
+pub const SCHEMA_VERSION: i64 = 3
 
 const SCHEMA: str = r#"
 CREATE TABLE IF NOT EXISTS sources(
@@ -54,7 +59,7 @@ CREATE TABLE IF NOT EXISTS events(
     call_id TEXT NOT NULL DEFAULT '',
     text TEXT NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS events_addr ON events(session_id, turn, n);
+CREATE INDEX IF NOT EXISTS events_addr ON events(session_id, turn, n);
 CREATE INDEX IF NOT EXISTS events_call ON events(session_id, call_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text, content='events', content_rowid='rowid', tokenize='unicode61');
 "#
@@ -262,14 +267,67 @@ pub fn discover(harness: threadhop.model.Harness, root: str) -> Vec<str> needs {
 /// Brings one source up to date.
 pub fn Index.ingest(mut ix: Index, path: str, harness: threadhop.model.Harness) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
     let row = load_source(mut ix.db, path)?
-    ingest_row(mut ix.db, path, harness, move row)?
+    let g = Group {}
+    defer { if g.open { rollback_group(mut ix.db) } }
+    let r = ingest_row(mut ix.db, path, harness, move row, mut g)?
+    commit_group(mut ix.db, mut g)?
+    r
 }
 
-fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harness, move row: Option<SourceRow>) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+// Commits are grouped: each one costs milliseconds and flushes a small FTS segment, so the
+// sources of one refresh share a transaction until it holds `GROUP_EVENTS` new events. Each
+// source runs in its own savepoint inside it, so a source's events, sessions and cursor
+// still apply together or not at all.
+
+/// New events after which the group transaction commits.
+const GROUP_EVENTS: u64 = 50_000
+
+/// The group transaction, begun lazily before the first write.
+struct Group {
+    open: bool = false
+    events: u64 = 0
+}
+
+fn begin_group(mut db: bsqlite.Database, mut g: Group) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if g.open { return }
+    let _ = db.exec("BEGIN")?
+    g.open = true
+}
+
+/// Commits the group transaction; it is rolled back when COMMIT fails.
+fn commit_group(mut db: bsqlite.Database, mut g: Group) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !g.open { return }
+    g.open = false
+    g.events = 0
+    match try db.exec("COMMIT") {
+        .Ok(_) => (),
+        .Err(e) => { rollback_group(mut db); fail e }
+    }
+}
+
+fn rollback_group(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+}
+
+fn rollback_source(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if !db.is_in_transaction() { return }
+    let _ = try db.exec("ROLLBACK TO source")
+    let _ = try db.exec("RELEASE source")
+}
+
+fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harness, move row: Option<SourceRow>, mut g: Group) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
     let st = match try std.sys.Fs.stat(path) {
         .Ok(s) => s,
         .Err(_) => {
-            if row.is_some() { db.transaction { mut db => forget_source(mut db, path)? }? }
+            if row.is_some() {
+                begin_group(mut db, mut g)?
+                let _ = db.exec("SAVEPOINT source")?
+                let released = false
+                defer { if !released { rollback_source(mut db) } }
+                forget_source(mut db, path)?
+                let _ = db.exec("RELEASE source")?
+                released = true
+            }
             return IngestReport { status: .Missing, events: 0, skipped: 0 }
         }
     }
@@ -295,7 +353,6 @@ fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harn
             }
             // A database shrinks on checkpoint or vacuum; its adapter reconciles from `state`.
             if (size < r.size && !is_db) || inode != r.inode || r.harness != harness.name() {
-                db.transaction { mut db => drop_source_sessions(mut db, path)? }?
                 status = .Reindexed
             } else {
                 cursor = r.offset
@@ -305,6 +362,11 @@ fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harn
         }
         .None => (),
     }
+    begin_group(mut db, mut g)?
+    let _ = db.exec("SAVEPOINT source")?
+    let released = false
+    defer { if !released { rollback_source(mut db) } }
+    if status == .Reindexed { drop_source_sessions(mut db, path)? }
     let total = IngestReport { status, events: 0, skipped: 0 }
     loop {
         let batch = read_source(harness, threadhop.adapters.Source { path: path.clone(), size, cursor, state: state.clone() })?
@@ -312,12 +374,15 @@ fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harn
         cursor = batch.cursor
         state = batch.state.clone()
         let pos = SourcePos { path: path.clone(), harness, size, mtime, inode, offset: cursor, state: state.clone(), skipped: prev_skipped }
-        let applied = db.transaction { mut db => apply_batch(mut db, pos, batch)? }?
+        let applied = apply_batch(mut db, pos, batch)?
         total.events += applied.events
         total.skipped += applied.skipped
         prev_skipped += applied.skipped
         if !more { break }
     }
+    let _ = db.exec("RELEASE source")?
+    released = true
+    g.events += total.events
     total
 }
 
@@ -361,12 +426,18 @@ fn apply_batch(mut db: bsqlite.Database, pos: SourcePos, batch: threadhop.adapte
         .Ok(f) => f,
         .Err(e) => { let _ = finish_statement(move ins, mut db); fail e }
     }
-    let res = try insert_events(mut db, mut ins, mut fts, pos, batch)
+    let trn = match try db.prepare("INSERT OR REPLACE INTO turns(session_id, n, started_at, outline_line) VALUES (?, ?, ?, ?)") {
+        .Ok(t) => t,
+        .Err(e) => { let _ = finish_statement(move ins, mut db); let _ = finish_statement(move fts, mut db); fail e }
+    }
+    let res = try insert_events(mut db, mut ins, mut fts, mut trn, pos, batch)
     let e1 = finish_statement(move ins, mut db)
     let e2 = finish_statement(move fts, mut db)
+    let e3 = finish_statement(move trn, mut db)
     let report = match res { .Ok(r) => r, .Err(e) => fail e }
     if e1 is .Some(e) { fail e }
     if e2 is .Some(e) { fail e }
+    if e3 is .Some(e) { fail e }
     report
 }
 
@@ -389,15 +460,43 @@ fn finish_statement(move st: bsqlite.Statement, mut db: bsqlite.Database) -> Opt
 
 /// Binds `vals` to `st` (from parameter 1), runs it and resets it for the next use.
 fn run_statement(mut st: bsqlite.Statement, mut db: bsqlite.Database, vals: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for i in 0..vals.len() { st.bind((i + 1).to_u32(), vals[i].clone())? }
+    for i in 0..vals.len() { st.bind((i + 1).to_u32(), vals[i])? }
     while st.step(mut db)? == .Row {}
     st.reset(mut db)?
 }
 
-fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut fts: bsqlite.Statement, pos: SourcePos, batch: threadhop.adapters.Batch) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Characters of each event's text that a turn's outline line is built from.
+const OUTLINE_HEAD: u64 = 600
+
+/// The first `max` characters of `s` (what SQL `substr(s, 1, max)` returns).
+fn head_chars(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let i: u64 = 0
+    let chars: u64 = 0
+    while i < s.len() && chars < max {
+        i += 1
+        while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+        chars += 1
+    }
+    s[0..i].clone()
+}
+
+/// The events of one turn touched by a batch, kept for its outline line. `complete` when
+/// the batch inserted the turn's prompt, so every event of the turn is here; otherwise the
+/// line is rebuilt from the table.
+struct TurnBuf {
+    session: str
+    turn: u64
+    complete: bool
+    evs: Vec<threadhop.model.Event>
+}
+
+fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut fts: bsqlite.Statement, mut trn: bsqlite.Statement, pos: SourcePos, batch: threadhop.adapters.Batch) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error } {
     let tails: Map<str, Tail> = Map.new()
     let calls: Map<str, str> = Map.new()
-    let touched: Vec<(str, u64)> = []
+    let bufs: Vec<TurnBuf> = []
+    let at: Map<str, u64> = Map.new()
+    let sessions: Vec<str> = []
     let events: u64 = 0
     let dropped: u64 = 0
     for ev in batch.events {
@@ -409,7 +508,15 @@ fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut fts: 
         let tail = tails.get(ev.session) ?? Tail { turn: 0, n: 0, rowid: 0, kind: .None }
         if ev.append && tail.rowid > 0 && tail.kind is .Some(k) && k == ev.kind {
             append_text(mut db, tail.rowid, ev.text)?
-            touch(mut touched, ev.session, tail.turn)
+            let bi = turn_buf(mut bufs, mut at, mut sessions, ev.session, tail.turn, false)
+            // The tail is the newest event of its session, so the last one in a complete buffer.
+            if bufs[bi].complete && bufs[bi].evs.len() > 0 {
+                let li = bufs[bi].evs.len() - 1
+                let head = bufs[bi].evs[li].text.clone()
+                head.push("\n\n")
+                head.push(ev.text)
+                bufs[bi].evs[li].text = head_chars(head, OUTLINE_HEAD)
+            }
             continue
         }
         let turn = if ev.kind == .Prompt { tail.turn + 1 } else { tail.turn }
@@ -426,21 +533,34 @@ fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut fts: 
                 .None => call_tool(mut db, ev.session, ev.call_id)?,
             }
         }
+        let paths = std.text.join(ev.paths, "\n")
         run_statement(mut ins, mut db, [text(ev.session), int(turn), int(n), text(ev.kind.name()), text(ev.ts), text(tool),
-            text(std.text.join(ev.paths, "\n")), int(if ev.is_error { 1 } else { 0 }), text(ev.call_id), text(ev.text)])?
+            text(paths), int(if ev.is_error { 1 } else { 0 }), text(ev.call_id), text(ev.text)])?
         let rowid = db.last_insert_rowid()
         run_statement(mut fts, mut db, [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(ev.text))])?
         tails.insert(ev.session.clone(), Tail { turn, n, rowid, kind: .Some(ev.kind) })
-        touch(mut touched, ev.session, turn)
+        let bi = turn_buf(mut bufs, mut at, mut sessions, ev.session, turn, n == 1)
+        if bufs[bi].complete {
+            // The fields `turn_outline` reads, as `rebuild_turn` would load them.
+            bufs[bi].evs.push(threadhop.model.Event {
+                session: ev.session.clone(), turn, n, kind: ev.kind, ts: ev.ts.clone(), tool, paths: split_paths(paths),
+                is_error: ev.is_error, call_id: ev.call_id.clone(), text: head_chars(ev.text, OUTLINE_HEAD),
+            })
+        }
         events += 1
     }
-    let sessions: Vec<str> = []
-    for t in touched {
-        rebuild_turn(mut db, t.0, t.1)?
-        if !sessions.contains(t.0) { sessions.push(t.0.clone()) }
+    for b in bufs {
+        if b.complete {
+            let started = if b.evs.len() > 0 { b.evs[0].ts.clone() } else { "" }
+            run_statement(mut trn, mut db, [text(b.session), int(b.turn), text(started), text(turn_outline(b.evs.view_of()))])?
+        } else {
+            rebuild_turn(mut db, b.session, b.turn)?
+        }
     }
+    // Every turn up to a session's last has a row, so its turn count is its last turn.
     for s in sessions {
-        let _ = db.exec_params("UPDATE sessions SET turn_count = (SELECT coalesce(max(n), 0) FROM turns WHERE session_id = ?) WHERE id = ?", [text(s), text(s)])?
+        let last = (tails.get(s) ?? Tail { turn: 0, n: 0, rowid: 0, kind: .None }).turn
+        let _ = db.exec_params("UPDATE sessions SET turn_count = ? WHERE id = ?", [int(last), text(s)])?
     }
     let skipped = batch.skipped + dropped
     let _ = db.exec_params(
@@ -450,9 +570,15 @@ fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut fts: 
     IngestReport { status: .Read, events, skipped }
 }
 
-fn touch(mut touched: Vec<(str, u64)>, session: str, turn: u64) {
-    for t in touched { if t.1 == turn && t.0 == session { return } }
-    touched.push((session.clone(), turn))
+/// The buffer of `session`'s turn `turn`, added (with `complete`) when missing; also records
+/// the session in `sessions` the first time it is touched.
+fn turn_buf(mut bufs: Vec<TurnBuf>, mut at: Map<str, u64>, mut sessions: Vec<str>, session: str, turn: u64, complete: bool) -> u64 {
+    let key = "${session}\t${turn}"
+    if at.lookup(key) is .Some(i) { return i }
+    if !sessions.contains(session) { sessions.push(session.clone()) }
+    at.insert(key, bufs.len())
+    bufs.push(TurnBuf { session: session.clone(), turn, complete, evs: [] })
+    bufs.len() - 1
 }
 
 fn call_tool(mut db: bsqlite.Database, session: str, call_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -534,6 +660,8 @@ pub fn Index.refresh(mut ix: Index, roots: Roots) -> RefreshReport needs { std.s
     let report = RefreshReport { sources: 0, changed: 0, events: 0, skipped: 0, errors: [] }
     let known = load_sources(mut ix.db)?
     let seen: Set<str> = Set.new()
+    let g = Group {}
+    defer { if g.open { rollback_group(mut ix.db) } }
     for pair in [(threadhop.model.Harness.Claude, roots.claude.clone()), (.Codex, roots.codex.clone()), (.Opencode, roots.opencode.clone()), (.Antigravity, roots.antigravity.clone())] {
         let harness = pair.0
         if pair.1.is_empty() { continue }
@@ -541,7 +669,7 @@ pub fn Index.refresh(mut ix: Index, roots: Roots) -> RefreshReport needs { std.s
             seen.insert(path.clone())
             report.sources += 1
             let row: Option<SourceRow> = match known.get_view(path) { .Some(r) => Option.Some(r.to_owned()), .None => .None }
-            let res: Option<IngestReport> = try { .Some(ingest_row(mut ix.db, path, harness, move row)?) } catch {
+            let res: Option<IngestReport> = try { .Some(ingest_row(mut ix.db, path, harness, move row, mut g)?) } catch {
                 std.sys.IoError { kind, .. } => { report.errors.push("${path}: cannot read (${kind})"); .None }
                 e => { report.errors.push("${path}: index error ${e}"); .None }
             }
@@ -550,7 +678,9 @@ pub fn Index.refresh(mut ix: Index, roots: Roots) -> RefreshReport needs { std.s
                 report.events += r.events
                 report.skipped += r.skipped
             }
+            if g.events >= GROUP_EVENTS { commit_group(mut ix.db, mut g)? }
         }
+        commit_group(mut ix.db, mut g)?
         // Sources of a scanned harness that are no longer there.
         let gone: Vec<str> = []
         for p in known.keys_view() {
