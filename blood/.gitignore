@@ -2,3 +2,4 @@
 *.exe
 *.o
 !AGENTS.md
+target/
