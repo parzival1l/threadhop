@@ -236,7 +236,8 @@ fn load_source(mut db: bsqlite.Database, path: str) -> Option<SourceRow> needs {
 fn read_source(harness: threadhop.model.Harness, src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
     match harness {
         .Claude => threadhop.adapters.claude.read(src)?,
-        .Codex | .Opencode | .Antigravity => threadhop.adapters.Batch { cursor: src.cursor, state: src.state.clone() },
+        .Codex => threadhop.adapters.codex.read(src)?,
+        .Opencode | .Antigravity => threadhop.adapters.Batch { cursor: src.cursor, state: src.state.clone() },
     }
 }
 
@@ -245,7 +246,8 @@ pub fn discover(harness: threadhop.model.Harness, root: str) -> Vec<str> needs {
     if root.is_empty() { return [] }
     match harness {
         .Claude => threadhop.adapters.claude.discover(root),
-        .Codex | .Opencode | .Antigravity => [],
+        .Codex => threadhop.adapters.codex.discover(root),
+        .Opencode | .Antigravity => [],
     }
 }
 

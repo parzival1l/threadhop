@@ -1,0 +1,637 @@
+namespace threadhop.adapters.codex
+
+// Codex CLI rollouts (`~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl[.zst]`) to events.
+//
+// Checked against openai/codex @ cfbdbdcc (see the Codex section of the format research):
+// - Each line is `{timestamp, type, payload}`. `response_item` lines are the only source of
+//   content. `event_msg` lines repeat prompts, replies and reasoning in `legacy` history mode
+//   and are ignored, so nothing is indexed twice.
+// - A `message` with role `user` is a prompt unless it is context Codex injects: AGENTS.md
+//   instructions, `<environment_context>`, `<user_instructions>`, `<skill>`, `<turn_aborted>`
+//   and the other wrappers in `is_known_contextual_user_text` (thread-store rollback.rs).
+//   Role `developer` and `system` messages are never shown.
+// - `reasoning` becomes thinking from its `summary` texts only; `encrypted_content` and raw
+//   `content` are never read.
+// - `function_call`, `custom_tool_call` and `local_shell_call` are tool calls; their outputs
+//   are tool results linked by `call_id`. Exec output headers (`Exit code: N`, `Process
+//   exited with code N`) and the older `{"output", "metadata": {"exit_code"}}` form set the
+//   error flag and are removed from the text.
+// - Session ID: `session_meta.payload.id`, or the ID in the file name when the first line is
+//   not a session_meta. A replacement rollout (`…-<thread>_<rollout>.jsonl`) shares its
+//   thread's `id`, so it is indexed as its own session `<thread>_<rollout>` (v1: no merging).
+// - Sub-agent and internal rollouts (`parent_thread_id`, `agent_*`, `source.subagent`,
+//   `source.internal`) produce no events.
+// - `.jsonl.zst` (cold rollouts Codex compresses once) are decompressed whole and re-read
+//   from the start on every change, resetting the session. A `.zst` next to its `.jsonl`
+//   (mid-compression) is left out of discovery.
+
+/// Top-level line types that carry nothing ThreadHop shows (or duplicate `response_item`).
+const IGNORED_TYPES: [str; 11] = ["event_msg", "turn_context", "compacted", "token_usage_record", "world_state", "dynamic_tools_updated", "inter_agent_communication", "inter_agent_communication_metadata", "retained_context", "security_risk_score", "realtime_item"]
+
+/// `response_item` payload types that are not shown.
+const IGNORED_ITEMS: [str; 13] = ["additional_tools", "agent_message", "tool_search_call", "tool_search_output", "web_search_call", "image_generation_call", "compaction", "configuration_update", "compaction_trigger", "context_compaction", "other", "ghost_snapshot", "item_reference"]
+
+/// Context Codex injects as `user` messages: (start, end) of the trimmed text.
+const CONTEXT_WRAPPERS: [(str, str); 10] = [
+    ("# AGENTS.md instructions", "</INSTRUCTIONS>"),
+    ("<environment_context>", "</environment_context>"),
+    ("<user_instructions>", "</user_instructions>"),
+    ("<skill>", "</skill>"),
+    ("<user_shell_command>", "</user_shell_command>"),
+    ("<turn_aborted>", "</turn_aborted>"),
+    ("<subagent_notification>", "</subagent_notification>"),
+    ("<recommended_plugins>", "</recommended_plugins>"),
+    ("<goal_context>", "</goal_context>"),
+    ("<codex_internal_context", "</codex_internal_context>"),
+]
+
+/// Context injected as `user` text that only has a known start.
+const CONTEXT_PREFIXES: [str; 4] = [
+    "Warning: The maximum number of unified exec processes you can keep open is",
+    "Warning: apply_patch was requested via ",
+    "Warning: Your account was flagged for potentially high-risk cyber activity",
+    "<hook_prompt ",
+]
+
+/// Lines of an exec output header, before its `Output:` line.
+const EXEC_HEADER_PREFIXES: [str; 7] = ["Chunk ID:", "Wall time:", "Process exited with code ", "Process running with session ID", "Original token count:", "Exit code:", "Total output lines:"]
+
+/// Tools whose input is a shell command.
+const SHELL_TOOLS: [str; 5] = ["exec_command", "shell", "shell_command", "container.exec", "local_shell"]
+
+/// Argument keys that name a file or directory.
+const PATH_KEYS: [str; 10] = ["path", "file_path", "filePath", "workdir", "cwd", "dir", "directory", "file", "filename", "notebook_path"]
+
+/// Most decompressed bytes read from one `.jsonl.zst` rollout.
+const ZST_MAX_OUT: u64 = 1024 * 1024 * 1024
+
+pub fn discover(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk_dir(root, mut out)
+    out.sort()
+    out
+}
+
+fn walk_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try std.sys.Fs.list(dir)
+    let .Ok(list) = move entries else { return }
+    let plain: Set<str> = Set.new()
+    for e in list {
+        if e.kind == .File && e.name.starts_with("rollout-") && e.name.ends_with(".jsonl") { plain.insert(e.name.clone()) }
+    }
+    for e in list {
+        let path = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            walk_dir(path, mut out)
+        } else if e.kind == .File && e.name.starts_with("rollout-") {
+            if e.name.ends_with(".jsonl") {
+                out.push(path)
+            } else if e.name.ends_with(".jsonl.zst") {
+                // Mid-compression both exist; the plain file is the one still indexed.
+                if !plain.contains(e.name[0..e.name.len() - 4].clone()) { out.push(path) }
+            }
+        }
+    }
+}
+
+/// What a read carries over to the next read of the same file.
+struct State {
+    /// Session ID, decided by the first line read ("" before any).
+    sid: str
+    /// The rollout belongs to a sub-agent or internal thread: nothing is shown.
+    sub: bool
+}
+
+fn State.decode(s: str) -> State {
+    let parts = s.split("\t")
+    if parts.len() == 3 && parts[0] == "x1" {
+        return State { sid: parts[1].clone(), sub: parts[2] == "sub" }
+    }
+    State { sid: "", sub: false }
+}
+
+fn State.encode(st: State) -> str { "x1\t${st.sid}\t${if st.sub { "sub" } else { "" }}" }
+
+/// The ID part of a rollout file name: `<thread>` or `<thread>_<rollout>`.
+pub fn file_ids(path: str) -> str {
+    let name = if path.ends_with(".zst") { threadhop.adapters.stem(path, ".jsonl.zst") } else { threadhop.adapters.stem(path, ".jsonl") }
+    // `rollout-` + `YYYY-MM-DDThh-mm-ss` + `-`
+    if name.starts_with("rollout-") && name.len() > 28 && name.byte(27) == '-' { return name[28..name.len()].clone() }
+    name
+}
+
+pub fn read(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    if src.path.ends_with(".zst") { return read_zst(src)? }
+    let lines = threadhop.adapters.read_lines(src.path, src.cursor, src.size)?
+    let st = State.decode(src.state)
+    let acc = parse(lines.bytes.view_of(), src.path, mut st)
+    threadhop.adapters.Batch {
+        sessions: acc.sessions(st),
+        events: acc.events,
+        cursor: lines.end,
+        state: st.encode(),
+        skipped: acc.skipped,
+        more: lines.end < src.size && lines.end > src.cursor,
+    }
+}
+
+/// A compressed rollout is written once: read all of it and replace the session.
+fn read_zst(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    if src.size > 0 {
+        let fd = std.sys.Fs.open(src.path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, src.size, mut raw)?
+    }
+    let plain = match try std.compress.zstd.decompress(raw.view_of(), ZST_MAX_OUT) {
+        .Ok(v) => v,
+        // Not a complete frame (yet): count it and wait for the file to change.
+        .Err(_) => return threadhop.adapters.Batch { cursor: src.cursor, state: src.state.clone(), skipped: 1 },
+    }
+    let text = plain.view_of()
+    let st = State { sid: "", sub: false }
+    // A compressed file is final: a last line without "\n" is still a whole record.
+    let acc = if text.len() > 0 && text[text.len() - 1] != '\n' {
+        let whole = std.bytes.Bytes.with_capacity(text.len() + 1)
+        whole.push_bytes(text)
+        whole.push_byte('\n')
+        parse(whole.view_of(), src.path, mut st)
+    } else {
+        parse(text, src.path, mut st)
+    }
+    let resets: Vec<str> = []
+    if !st.sid.is_empty() { resets.push(st.sid.clone()) }
+    threadhop.adapters.Batch {
+        sessions: acc.sessions(st),
+        events: acc.events,
+        resets,
+        cursor: src.size,
+        state: st.encode(),
+        skipped: acc.skipped,
+    }
+}
+
+struct Acc {
+    meta: threadhop.adapters.SessionMeta
+    events: Vec<threadhop.adapters.NewEvent>
+    skipped: u64
+}
+
+fn Acc.sessions(acc: Acc, st: State) -> Vec<threadhop.adapters.SessionMeta> {
+    if st.sub || st.sid.is_empty() { return [] }
+    let m = acc.meta.clone()
+    m.id = st.sid.clone()
+    [m]
+}
+
+/// Handles every complete line of `b`.
+fn parse(b: [u8], path: str, mut st: State) -> Acc {
+    let acc = Acc { meta: threadhop.adapters.SessionMeta { id: "" }, events: [], skipped: 0 }
+    let a: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != '\n' { continue }
+        let line = b[a..i]
+        a = i + 1
+        if is_blank(line) { continue }
+        match try handle_line(line, path, mut st, mut acc.meta) {
+            .Ok(.Some(evs)) => acc.events.append_move(move evs),
+            .Ok(.None) => acc.skipped += 1,
+            .Err(_) => acc.skipped += 1,
+        }
+    }
+    acc
+}
+
+fn is_blank(line: [u8]) -> bool {
+    for c in line {
+        if !(c == ' ' || c == '\t' || c == '\r') { return false }
+    }
+    true
+}
+
+/// A string field, or "" when missing, null or not a string.
+fn str_field(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return "" }
+    if v.kind()? == .Str { v.as_str()? } else { "" }
+}
+
+/// Whether `key` is present and not null.
+fn has_field(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return false }
+    v.kind()? != .Null
+}
+
+/// Whether `b` is exactly one JSON object.
+fn is_object(b: [u8]) -> bool {
+    match try check_object(b) {
+        .Ok(ok) => ok,
+        .Err(_) => false,
+    }
+}
+
+fn check_object(b: [u8]) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(b)
+    if c.kind()? != .Object { return false }
+    let probe = c
+    probe.skip_value()?
+    is_blank(b[probe.offset()..b.len()])
+}
+
+/// The events of one line, `.None` for a malformed or unknown record (counted as skipped),
+/// or an empty list for a record that is valid but shows nothing.
+fn handle_line(line: [u8], path: str, mut st: State, mut meta: threadhop.adapters.SessionMeta) -> Option<Vec<threadhop.adapters.NewEvent>> fails { std.json.Bad } {
+    let none: Vec<threadhop.adapters.NewEvent> = []
+    // Validate the whole record before reading it, so a bad line emits nothing.
+    if !is_object(line) { return .None }
+    let c = std.json.Cursor.new(line)
+    let ty = str_field(c, "type")?
+    let ts = str_field(c, "timestamp")?
+    let payload_opt = c.opt_field("payload")?
+    // Rollouts from before the envelope: a bare meta line, then bare response items.
+    let bare_meta = payload_opt.is_none() && ty.is_empty() && has_field(c, "id")?
+    let bare_item = payload_opt.is_none() && !ty.is_empty() && !bare_meta
+    if ty == "session_meta" || bare_meta {
+        let p = match payload_opt { .Some(p) => p, .None => c }
+        if p.kind()? != .Object { return .None }
+        if st.sid.is_empty() {
+            let ids = file_ids(path)
+            let id = str_field(p, "id")?
+            st.sid = if ids.contains("_") || id.is_empty() { ids } else { id }
+            st.sub = is_subagent(p)?
+            let started = str_field(p, "timestamp")?
+            if !started.is_empty() { meta.started_at = started }
+        }
+        if meta.cwd.is_empty() { meta.cwd = str_field(p, "cwd")? }
+        touch_time(mut meta, ts)
+        return .Some(none)
+    }
+    if st.sid.is_empty() { st.sid = file_ids(path) }
+    if st.sub { return .Some(none) }
+    if ty == "turn_context" {
+        if payload_opt is .Some(p) {
+            if p.kind()? == .Object && meta.cwd.is_empty() { meta.cwd = str_field(p, "cwd")? }
+        }
+    }
+    if ty != "response_item" && !bare_item {
+        if ty == "turn_context" { touch_time(mut meta, ts); return .Some(none) }
+        for t in IGNORED_TYPES { if ty == t { return .Some(none) } }
+        if ty == "state" || has_field(c, "record_type")? { return .Some(none) }
+        return .None
+    }
+    let item = match payload_opt { .Some(p) => p, .None => c }
+    if item.kind()? != .Object { return .None }
+    touch_time(mut meta, ts)
+    item_events(item, st.sid, ts)?
+}
+
+fn touch_time(mut meta: threadhop.adapters.SessionMeta, ts: str) {
+    if ts.is_empty() { return }
+    if meta.started_at.is_empty() { meta.started_at = ts.clone() }
+    meta.updated_at = ts.clone()
+}
+
+/// Whether a session_meta payload belongs to a sub-agent or internal thread.
+fn is_subagent(p: std.json.Cursor) -> bool fails { std.json.Bad } {
+    for k in ["parent_thread_id", "agent_role", "agent_type", "agent_nickname", "agent_path"] {
+        if has_field(p, k)? { return true }
+    }
+    if p.opt_field("source")? is .Some(s) {
+        if s.kind()? == .Object {
+            if has_field(s, "subagent")? || has_field(s, "internal")? { return true }
+        }
+    }
+    let ts = str_field(p, "thread_source")?
+    ts == "subagent" || ts == "guardian_review" || ts == "memory_consolidation"
+}
+
+fn item_events(item: std.json.Cursor, sid: str, ts: str) -> Option<Vec<threadhop.adapters.NewEvent>> fails { std.json.Bad } {
+    let out: Vec<threadhop.adapters.NewEvent> = []
+    let it = str_field(item, "type")?
+    if it == "message" {
+        let role = str_field(item, "role")?
+        if role == "user" {
+            let text = user_text(item)?
+            if !text.is_empty() { out.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .Prompt, ts: ts.clone(), text }) }
+        } else if role == "assistant" {
+            let text = content_text(item, "output_text")?
+            if !text.is_empty() { out.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .Reply, ts: ts.clone(), text }) }
+        }
+        return .Some(out)
+    }
+    if it == "reasoning" {
+        let parts: Vec<str> = []
+        if item.opt_field("summary")? is .Some(sum) {
+            if sum.kind()? == .Array {
+                let e = sum
+                while e.next_elem()? is .Some(p) {
+                    if p.kind()? != .Object { continue }
+                    let t = str_field(p, "text")?.trim()
+                    if !t.is_empty() { parts.push(t) }
+                }
+            }
+        }
+        let text = std.text.join(parts, "\n\n")
+        if !text.is_empty() { out.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .Thinking, ts: ts.clone(), text }) }
+        return .Some(out)
+    }
+    if it == "function_call" || it == "custom_tool_call" || it == "local_shell_call" {
+        out.push(call_event(item, it, sid, ts)?)
+        return .Some(out)
+    }
+    if it == "function_call_output" || it == "custom_tool_call_output" {
+        let r = result_of(item)?
+        out.push(threadhop.adapters.NewEvent {
+            session: sid.clone(),
+            kind: .ToolResult,
+            ts: ts.clone(),
+            is_error: r.is_error,
+            call_id: str_field(item, "call_id")?,
+            text: r.text,
+        })
+        return .Some(out)
+    }
+    for t in IGNORED_ITEMS { if it == t { return .Some(out) } }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/// Whether one user text fragment is context Codex injected rather than typed.
+pub fn is_context_text(text: str) -> bool {
+    let t = text.trim()
+    for w in CONTEXT_WRAPPERS {
+        if t.starts_with(w.0) && t.ends_with(w.1) { return true }
+    }
+    for p in CONTEXT_PREFIXES { if t.starts_with(p) { return true } }
+    // `<external_KEY>…</external_KEY>`
+    if t.starts_with("<external_") {
+        let found = try t.find(">")
+        if found is .Ok(gt) {
+            let key = t[10..gt].clone()
+            if !key.is_empty() && !key.contains(" ") && t.ends_with("</external_${key}>") { return true }
+        }
+    }
+    false
+}
+
+/// An image label Codex puts around an attached image (`<image name=…>`, `<image>`, `</image>`).
+fn is_image_tag(t: str) -> bool {
+    (t == "<image>" || t == "</image>" || (t.starts_with("<image name=") && t.ends_with(">"))) && !t.contains("\n")
+}
+
+/// A user message's prompt text: "" when any fragment is injected context.
+fn user_text(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(content) = item.opt_field("content")? else { return "" }
+    let ck = content.kind()?
+    if ck == .Str {
+        let s = content.as_str()?
+        return if is_context_text(s) { "" } else { s.trim() }
+    }
+    if ck != .Array { return "" }
+    let texts: Vec<str> = []
+    let image = false
+    let e = content
+    while e.next_elem()? is .Some(p) {
+        if p.kind()? != .Object { continue }
+        let pt = str_field(p, "type")?
+        if pt == "input_text" || pt == "text" {
+            let t = str_field(p, "text")?
+            // Codex's own predicate: one contextual fragment makes the message context.
+            if is_context_text(t) { return "" }
+            let tt = t.trim()
+            if !tt.is_empty() && !is_image_tag(tt) { texts.push(tt) }
+        } else if pt == "input_image" || pt == "image" {
+            image = true
+        }
+    }
+    let text = std.text.join(texts, "\n\n")
+    if text.is_empty() && image { "[image]" } else { text }
+}
+
+/// The `text` of every content part of type `want`, joined.
+fn content_text(item: std.json.Cursor, want: str) -> str fails { std.json.Bad } {
+    let .Some(content) = item.opt_field("content")? else { return "" }
+    let ck = content.kind()?
+    if ck == .Str { return content.as_str()?.trim() }
+    if ck != .Array { return "" }
+    let texts: Vec<str> = []
+    let e = content
+    while e.next_elem()? is .Some(p) {
+        if p.kind()? != .Object { continue }
+        if str_field(p, "type")? == want {
+            let t = str_field(p, "text")?.trim()
+            if !t.is_empty() { texts.push(t) }
+        }
+    }
+    std.text.join(texts, "\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Tool calls
+// ---------------------------------------------------------------------------
+
+fn call_event(item: std.json.Cursor, it: str, sid: str, ts: str) -> threadhop.adapters.NewEvent fails { std.json.Bad } {
+    let call_id = str_field(item, "call_id")?
+    if call_id.is_empty() { call_id = str_field(item, "id")? }
+    if it == "local_shell_call" {
+        let cmd: str = ""
+        let workdir: str = ""
+        let input_raw: str = "{}"
+        if item.opt_field("action")? is .Some(action) {
+            if action.kind()? == .Object {
+                input_raw = std.text.from_utf8_slice(action.raw()?) ?? "{}"
+                cmd = command_of(action)?
+                workdir = str_field(action, "working_directory")?
+            }
+        }
+        return threadhop.adapters.NewEvent {
+            session: sid.clone(), kind: .ToolCall, ts: ts.clone(), tool: "local_shell", call_id,
+            paths: shell_paths(cmd, workdir), text: "${shell_abbr(cmd)}\n${input_raw}",
+        }
+    }
+    let name = str_field(item, "name")?
+    let tool = if name.is_empty() { "unknown" } else { name }
+    if it == "custom_tool_call" {
+        // Freeform input (an apply_patch patch): kept as raw text, it is not JSON.
+        let input = str_field(item, "input")?
+        let paths = patch_paths(input)
+        let abbr = if tool == "apply_patch" { patch_abbr(paths) } else { tool.clone() }
+        return threadhop.adapters.NewEvent { session: sid.clone(), kind: .ToolCall, ts: ts.clone(), tool: tool.clone(), call_id, paths, text: "${abbr}\n${input}" }
+    }
+    // function_call: `arguments` is a JSON object encoded as a string.
+    let args = str_field(item, "arguments")?
+    let bytes = std.bytes.of_str(args)
+    let abbr = tool.clone()
+    let paths: Vec<str> = []
+    if is_object(bytes.view_of()) {
+        let a = std.json.Cursor.new(bytes.view_of())
+        let is_shell = false
+        for t in SHELL_TOOLS { if tool == t { is_shell = true } }
+        if is_shell {
+            let cmd = command_of(a)?
+            abbr = shell_abbr(cmd)
+            paths = shell_paths(cmd, str_field(a, "workdir")?)
+        } else if tool == "apply_patch" {
+            let patch = str_field(a, "input")?
+            paths = patch_paths(patch)
+            abbr = patch_abbr(paths)
+        } else {
+            paths = arg_paths(a)?
+            if tool == "update_plan" { abbr = "Updating plan" }
+            else if !paths.is_empty() { abbr = "${tool} ${threadhop.adapters.basename(paths[0])}" }
+        }
+    }
+    threadhop.adapters.NewEvent { session: sid.clone(), kind: .ToolCall, ts: ts.clone(), tool: tool.clone(), call_id, paths, text: "${abbr}\n${args}" }
+}
+
+/// The shell command of a tool input: `cmd`, or `command` as a string or an argv
+/// (`["bash", "-lc", script]` gives the script).
+fn command_of(a: std.json.Cursor) -> str fails { std.json.Bad } {
+    let cmd = str_field(a, "cmd")?
+    if !cmd.is_empty() { return cmd }
+    let .Some(c) = a.opt_field("command")? else { return "" }
+    let k = c.kind()?
+    if k == .Str { return c.as_str()? }
+    if k != .Array { return "" }
+    let argv: Vec<str> = []
+    let e = c
+    while e.next_elem()? is .Some(p) { if p.kind()? == .Str { argv.push(p.as_str()?) } }
+    if argv.len() >= 3 && (argv[argv.len() - 2] == "-lc" || argv[argv.len() - 2] == "-c") { return argv[argv.len() - 1].clone() }
+    std.text.join(argv, " ")
+}
+
+fn shell_abbr(cmd: str) -> str {
+    let line = threadhop.model.first_line(cmd.trim())
+    if line.is_empty() { "$ command" } else { threadhop.model.clip("$ ${line}", 160) }
+}
+
+/// Paths of a shell call: its working directory, path-like words of the command, and the
+/// files of an `apply_patch` heredoc (whose body is not scanned for words).
+fn shell_paths(cmd: str, workdir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    push_path(mut out, workdir)
+    let patch = patch_paths(cmd)
+    let words = if patch.is_empty() { cmd.clone() } else { threadhop.model.first_line(cmd) }
+    for p in threadhop.adapters.claude.command_paths(words) { push_path(mut out, p) }
+    for p in patch { push_path(mut out, p) }
+    out
+}
+
+/// Files named by `*** Add/Update/Delete File:` and `*** Move to:` lines of a patch.
+pub fn patch_paths(patch: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !patch.contains("*** ") { return out }
+    for l in patch.lines() {
+        let t = l.trim()
+        for pre in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "] {
+            if t.starts_with(pre) { push_path(mut out, t[pre.len()..t.len()].trim()) }
+        }
+    }
+    out
+}
+
+fn patch_abbr(paths: [str]) -> str {
+    if paths.is_empty() { return "apply_patch" }
+    let names: Vec<str> = []
+    for p in paths { names.push(threadhop.adapters.basename(p)) }
+    threadhop.model.clip("Patching ${std.text.join(names, ", ")}", 160)
+}
+
+/// Top-level string arguments whose key names a file or directory, and `paths` lists.
+fn arg_paths(a: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    for k in PATH_KEYS { push_path(mut out, str_field(a, k)?) }
+    if a.opt_field("paths")? is .Some(ps) {
+        if ps.kind()? == .Array {
+            let e = ps
+            while e.next_elem()? is .Some(p) { if p.kind()? == .Str { push_path(mut out, p.as_str()?) } }
+        }
+    }
+    out
+}
+
+fn push_path(mut out: Vec<str>, p: str) {
+    if !p.is_empty() && !out.contains(p) { out.push(p.clone()) }
+}
+
+// ---------------------------------------------------------------------------
+// Tool results
+// ---------------------------------------------------------------------------
+
+struct Output {
+    text: str
+    is_error: bool
+}
+
+fn result_of(item: std.json.Cursor) -> Output fails { std.json.Bad } {
+    let .Some(o) = item.opt_field("output")? else { return Output { text: "", is_error: false } }
+    let k = o.kind()?
+    if k == .Array { return Output { text: items_text(o)?, is_error: false } }
+    if k == .Object {
+        // `{content, success}` payloads from older writers.
+        let text = str_field(o, "content")?
+        let failed = match o.opt_field("success")? {
+            .Some(s) => s.kind()? == .Bool && !s.as_bool()?,
+            .None => false,
+        }
+        return Output { text, is_error: failed }
+    }
+    if k != .Str { return Output { text: "", is_error: false } }
+    let s = o.as_str()?
+    // Older shell and apply_patch outputs: `{"output": "...", "metadata": {"exit_code": N}}`.
+    let bytes = std.bytes.of_str(s)
+    if s.starts_with("{") && is_object(bytes.view_of()) {
+        let j = std.json.Cursor.new(bytes.view_of())
+        if j.opt_field("output")? is .Some(out) {
+            if out.kind()? == .Str {
+                let code: i64 = 0
+                if j.opt_field("metadata")? is .Some(m) {
+                    if m.kind()? == .Object { code = m.opt_i64("exit_code")? ?? 0 }
+                }
+                return Output { text: out.as_str()?, is_error: code != 0 }
+            }
+        }
+    }
+    exec_output(s)
+}
+
+/// Content items joined: texts, and `[image]` for images.
+fn items_text(arr: std.json.Cursor) -> str fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    let e = arr
+    while e.next_elem()? is .Some(p) {
+        if p.kind()? != .Object { continue }
+        let pt = str_field(p, "type")?
+        if pt == "input_text" || pt == "output_text" || pt == "text" { parts.push(str_field(p, "text")?) }
+        else if pt == "input_image" || pt == "image" { parts.push("[image]") }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Splits an exec output header (`Exit code: 1` / `Process exited with code 1`, wall time,
+/// chunk ID, … then `Output:`) from its body. A non-zero exit code is an error.
+pub fn exec_output(s: str) -> Output {
+    let marker = "Output:\n"
+    let at = match try s.find(marker) { .Ok(i) => i, .Err(_) => return Output { text: s.clone(), is_error: false } }
+    if at > 1000 || (at > 0 && s.byte(at - 1) != '\n') { return Output { text: s.clone(), is_error: false } }
+    let code: i64 = 0
+    for l in s[0..at].lines() {
+        let t = l.trim()
+        if t.is_empty() { continue }
+        let known = false
+        for p in EXEC_HEADER_PREFIXES { if t.starts_with(p) { known = true } }
+        if !known { return Output { text: s.clone(), is_error: false } }
+        for p in ["Process exited with code ", "Exit code: "] {
+            if t.starts_with(p) {
+                let n: Option<i64> = try std.num.parse_i64(t[p.len()..t.len()].trim())
+                match n {
+                    .Some(v) => code = v,
+                    .None => return Output { text: s.clone(), is_error: false },
+                }
+            }
+        }
+    }
+    Output { text: s[at + marker.len()..s.len()].clone(), is_error: code != 0 }
+}
