@@ -31,7 +31,7 @@ pub struct Args {
 }
 
 pub const DESCRIPTION: str = """
-    Search every coding-agent session on this machine (Claude Code, Codex, OpenCode) by words and filters, ranked by BM25. Without query, lists matching events newest first. One line per hit, starting with its address. Addresses are shared by find, outline and read.
+    Search every coding-agent session on this machine (Claude Code, Codex, OpenCode, Antigravity) by words and filters, ranked by BM25. Without query, lists matching events newest first. One line per hit, starting with its address. Addresses are shared by find, outline and read.
     Example:
       find query="fts rebuild" project=threadhop  -> a1b2c3d4/t12.e7  tool_call Edit  2d  threadhop  db.py: "…"
       outline address=a1b2c3d4/t12  -> one line per event of turn 12

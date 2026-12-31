@@ -232,7 +232,7 @@ test "index: refresh indexes the main conversations only" {
         assert s[4] == "t1.e5 tool_result read_file false s2.0 export const add = (a, b) => a - b;"
         assert s[5] == "t1.e6 tool_result run_command true s2.1 FAIL src/math.test.ts"
         let turns = ix.turns(MAIN)?
-        assert turns[0].outline_line == "\"Fix the failing test in src/math.ts\"  read_file  run_command ✗  edit_file  \"`add` subtracted; I changed it to `a + b`.\""
+        assert turns[0].outline_line == "\"Fix the failing test in src/math.ts\"  read_file  run_command npm test ✗  edit_file math utils.ts  \"`add` subtracted; I changed it to `a + b`.\""
     }
 }
 

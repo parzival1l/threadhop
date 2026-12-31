@@ -8,8 +8,9 @@ namespace threadhop.index
 // last line waits for the next call). Each batch commits in one transaction together with
 // the source's new cursor, so a crash never leaves events without their position.
 
-/// Bump when the schema or `threadhop.tokens` changes: an old cache is deleted and rebuilt.
-pub const SCHEMA_VERSION: i64 = 1
+/// Bump when the schema, `threadhop.tokens` or the stored outline lines change: an old cache is
+/// deleted and rebuilt.
+pub const SCHEMA_VERSION: i64 = 2
 
 const SCHEMA: str = r#"
 CREATE TABLE IF NOT EXISTS sources(
@@ -582,10 +583,18 @@ fn load_sources(mut db: bsqlite.Database) -> Map<str, SourceRow> needs { std.sys
 // Turn outline lines (built at ingest, stored in `turns.outline_line`)
 // ---------------------------------------------------------------------------
 
-/// Tools whose touched files the outline names.
-const EDIT_TOOLS: [str; 8] = ["Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch", "edit", "write", "patch"]
+/// Tools whose touched files the outline names: Claude Code; Codex; OpenCode; Antigravity
+/// (modern, then 1.x names).
+const EDIT_TOOLS: [str; 14] = [
+    "Edit", "MultiEdit", "Write", "NotebookEdit",
+    "apply_patch",
+    "edit", "write", "patch", "multiedit",
+    "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content",
+]
 /// Tools whose command and outcomes the outline shows. Their calls abbreviate as `$ <command>`.
-const SHELL_TOOLS: [str; 5] = ["Bash", "shell", "exec_command", "local_shell", "bash"]
+/// Claude Code; Codex (`local_shell` is the adapter's name for `local_shell_call`); OpenCode;
+/// Antigravity.
+const SHELL_TOOLS: [str; 8] = ["Bash", "exec_command", "shell", "shell_command", "container.exec", "local_shell", "bash", "run_command"]
 
 fn is_in(name: str, set: [str]) -> bool {
     for s in set { if s == name { return true } }

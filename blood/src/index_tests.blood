@@ -390,6 +390,20 @@ test "turn_outline groups tools, names edited files and collapses outcomes" {
     assert turn_outline(only.view_of()) == "\"just asking\""
 }
 
+test "turn_outline knows the edit and shell tools of every harness" {
+    for pair in [("exec_command", "apply_patch"), ("local_shell", "apply_patch"), ("bash", "edit"), ("bash", "multiedit"), ("run_command", "edit_file"), ("run_command", "write_to_file")] {
+        let evs: Vec<threadhop.model.Event> = [
+            e(.Prompt, "", [], false, "p"),
+            e(.ToolCall, pair.0, [], false, "$ go test ./...\n{}"),
+            e(.ToolResult, pair.0, [], true, "FAIL"),
+            e(.ToolCall, pair.1, ["/r/a.go"], false, "Editing a.go\n{}"),
+            e(.ToolCall, pair.0, [], false, "$ go test ./...\n{}"),
+            e(.ToolResult, pair.0, [], false, "ok"),
+        ]
+        assert turn_outline(evs.view_of()) == "\"p\"  ${pair.0}×2 go test ✗→✓  ${pair.1} a.go"
+    }
+}
+
 test "quote_term makes a safe phrase" {
     assert quote_term("a\"b") == "\"a\"\"b\""
     assert quote_term("NOT") == "\"NOT\""
