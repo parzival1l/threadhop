@@ -82,10 +82,11 @@ pub struct Roots {
 
 pub fn Roots.default() -> Roots needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "."
+    let data = match std.sys.Env.var("XDG_DATA_HOME") { .Some(d) => if d.is_empty() { "${home}/.local/share" } else { d }, .None => "${home}/.local/share" }
     Roots {
         claude: "${home}/.claude/projects",
         codex: "${home}/.codex/sessions",
-        opencode: "${home}/.local/share/opencode",
+        opencode: "${data}/opencode",
     }
 }
 
@@ -240,7 +241,8 @@ fn read_source(harness: threadhop.model.Harness, src: threadhop.adapters.Source)
     match harness {
         .Claude => threadhop.adapters.claude.read(src)?,
         .Codex => threadhop.adapters.codex.read(src)?,
-        .Opencode | .Antigravity => threadhop.adapters.Batch { cursor: src.cursor, state: src.state.clone() },
+        .Opencode => threadhop.adapters.opencode.read(src)?,
+        .Antigravity => threadhop.adapters.antigravity.read(src)?,
     }
 }
 
@@ -250,7 +252,8 @@ pub fn discover(harness: threadhop.model.Harness, root: str) -> Vec<str> needs {
     match harness {
         .Claude => threadhop.adapters.claude.discover(root),
         .Codex => threadhop.adapters.codex.discover(root),
-        .Opencode | .Antigravity => [],
+        .Opencode => threadhop.adapters.opencode.discover(root),
+        .Antigravity => threadhop.adapters.antigravity.discover(root),
     }
 }
 
@@ -271,6 +274,14 @@ fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harn
     let size = st.len
     let mtime = st.modified.ns
     let inode = st.inode
+    // A database in WAL mode commits into `-wal` and may leave the main file untouched.
+    let is_db = harness == .Opencode
+    if is_db {
+        if (try std.sys.Fs.stat("${path}-wal")) is .Ok(w) {
+            size += w.len
+            if w.modified.ns > mtime { mtime = w.modified.ns }
+        }
+    }
     let cursor: u64 = 0
     let state: str = ""
     let prev_skipped: u64 = 0
@@ -280,7 +291,8 @@ fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harn
             if r.size == size && r.mtime == mtime && r.inode == inode && r.harness == harness.name() {
                 return IngestReport { status: .Unchanged, events: 0, skipped: 0 }
             }
-            if size < r.size || inode != r.inode || r.harness != harness.name() {
+            // A database shrinks on checkpoint or vacuum; its adapter reconciles from `state`.
+            if (size < r.size && !is_db) || inode != r.inode || r.harness != harness.name() {
                 db.transaction { mut db => drop_source_sessions(mut db, path)? }?
                 status = .Reindexed
             } else {
