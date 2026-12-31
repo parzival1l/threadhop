@@ -1153,9 +1153,9 @@ def codex_lines(s: Session, rng, parent: str = "") -> list:
                 break
             if kind == "custom_tool_call":
                 emit(ts + 700, "response_item", {"type": "custom_tool_call_output", "call_id": cid, "output": output})
-            elif rng.random() < 0.1:
-                emit(ts + 700, "response_item", {"type": "function_call_output", "call_id": cid, "output": [{"type": "input_text", "text": output}]})
             else:
+                # Codex stores a one-text-item output as a plain string (function_tool_response
+                # in codex-rs core/src/tools/context.rs); only multi-item outputs are arrays.
                 emit(ts + 700, "response_item", {"type": "function_call_output", "call_id": cid, "output": output})
             if rng.random() < 0.5:
                 inp = rng.randrange(8000, 200000)

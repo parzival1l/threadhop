@@ -201,7 +201,8 @@ def read_codex(home):
                 check(pl["call_id"] in calls, f"{p}: output for unknown call {pl['call_id']}")
                 out = pl["output"]
                 text = out if isinstance(out, str) else "\n".join(c.get("text", "") for c in out)
-                m2 = re.search(r"^Process exited with code (\d+)$", text, re.M)
+                # Exec output with its exit header is always a plain string; arrays carry no exit code.
+                m2 = re.search(r"^Process exited with code (\d+)$", text, re.M) if isinstance(out, str) else None
                 r.add(Ev("tool_result", text, is_error=bool(m2 and m2.group(1) != "0")))
         if legacy:
             check(user_events == prompts, f"{p}: legacy file has {user_events} user_message events for {prompts} prompts")
