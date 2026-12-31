@@ -76,7 +76,7 @@ pub struct Roots {
     pub claude: str = ""
     pub codex: str = ""
     pub opencode: str = ""
-    /// Storage still being researched (spec step 5); empty until its adapter lands.
+    /// The base that holds `antigravity`, `antigravity-cli` and `antigravity-ide` (`~/.gemini`).
     pub antigravity: str = ""
 }
 
@@ -87,6 +87,7 @@ pub fn Roots.default() -> Roots needs { std.sys.Env } {
         claude: "${home}/.claude/projects",
         codex: "${home}/.codex/sessions",
         opencode: "${data}/opencode",
+        antigravity: "${home}/.gemini",
     }
 }
 

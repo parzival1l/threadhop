@@ -164,7 +164,7 @@ The tokenizer must split code text the way people search it: `parseByteRange` al
 - **Claude Code**: `~/.claude/projects/**/*.jsonl`. Merge assistant lines by `message.id`. User lines with `toolUseResult` or `tool_result` blocks are tool results, not prompts. Skip `isSidechain` lines and subagent files. Logic to mirror: `threadhop_core/indexer.py` on `main` and `src/claude-transcript.ts` on `migration/typescript`.
 - **Codex**: `~/.codex/sessions/**/rollout-*.jsonl`. `response_item` records are the source of truth; `event_msg` duplicates are ignored. Reasoning comes from summaries only, never encrypted content.
 - **OpenCode**: `~/.local/share/opencode/opencode.db` (or under `$XDG_DATA_HOME`), opened read-only. Supports both layouts: parts in `session_part`, and content inline in `session_message`. Rows are updated in place, so a session whose `time_updated` moved is re-read. Because the database uses WAL, change detection also watches the `-wal` file.
-- **Antigravity**: `~/.gemini/antigravity`, `antigravity-cli` and `antigravity-ide`, never `antigravity-backup`. Each conversation's plaintext `brain/<id>/.system_generated/logs/transcript_full.jsonl` is the source; `conversation_summaries.db` supplies titles and workspaces. The protobuf `.db` stores and the encrypted 1.x `.pb` files are not read. The transcript can be rewritten, so a changed file is re-read by step index.
+- **Antigravity**: Google's agent IDE and `agy` CLI. `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/<id>/.system_generated/logs/transcript_full.jsonl` (`transcript.jsonl` when missing), ordered by `step_index`; title and workspace from `conversation_summaries.db`, read-only. The file can be rewritten, so the adapter checks the line at its cursor and re-reads the session when it changed. Subagent conversations, `antigravity-backup`, and the protobuf and encrypted stores are not read.
 - **Cursor**: not in v1. Cursor became Grok Build in November 2026 and moved its history through four undocumented formats in six months. A later version may index its plaintext `agent-transcripts` JSONL mirrors, which hold prompts, replies and tool calls but no tool results or timestamps.
 
 `docs/research/2026-09-20-transcript-model-research.md` on `migration/typescript` holds the format research. Tests use small sanitized fixtures and temporary paths, never real history.
@@ -224,6 +224,6 @@ blood/bench/
 - [x] 2. Tools and server: `find`, `outline`, `read`, rendering with budgets and cut markers, MCP stdio server. End-to-end test that pipes JSON-RPC into the built binary. (Runs alongside steps 3 and 4.)
 - [x] 3. Codex adapter with fixtures. (Parallel.)
 - [x] 4. OpenCode adapter with fixtures. (Parallel.)
-- [ ] 5. Antigravity adapter with fixtures, once its storage research lands. (Parallel.)
+- [x] 5. Antigravity adapter with fixtures, once its storage research lands. (Parallel.)
 - [ ] 6. Synthetic history: a generator that writes realistic on-disk history for Claude Code, Codex, OpenCode and Antigravity into a temporary home, at sizes from a few sessions to 300,000 events. End-to-end tests and the benchmark run against it, and a one-line command runs the same benchmark on a real Mac.
 - [x] 7. Cursor research: where it stores chats and whether an adapter is feasible. Deferred past v1; see Sources.
