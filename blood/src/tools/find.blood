@@ -1,0 +1,191 @@
+namespace threadhop.tools.find
+
+// `find`: events by text and filters, ranked by BM25.
+//
+// The engine runs AND-only FTS5 queries and BM25 is a sum of per-term scores, so each
+// query word runs as its own MATCH (filters applied in SQL), each event's scores are
+// added up, and events are ordered by: matched every word, matched more quoted phrases,
+// matched more words, higher summed score.
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct Args {
+    /// Words to search, ranked by BM25. "Quotes" keep a phrase together.
+    pub query: Option<str> = .None
+    /// Session address or ID prefix.
+    pub session: Option<str> = .None
+    /// Substring of the session's working directory.
+    pub project: Option<str> = .None
+    /// Source harness.
+    pub harness: Option<threadhop.tools.HarnessArg> = .None
+    /// Only these event kinds.
+    pub kind: Option<Vec<threadhop.tools.KindArg>> = .None
+    /// Tool name, case-insensitive (Bash, Edit).
+    pub tool: Option<str> = .None
+    /// Substring of a file path a tool call named.
+    pub path: Option<str> = .None
+    /// Only events this recent: 30m, 12h, 7d, 2w, or an ISO date.
+    pub since: Option<str> = .None
+    /// Hits to return, 1-50 (default 10).
+    pub limit: Option<i64> = .None
+}
+
+pub const DESCRIPTION: str = """
+    Search every coding-agent session on this machine (Claude Code, Codex, OpenCode) by words and filters, ranked by BM25. Without query, lists matching events newest first. One line per hit, starting with its address. Addresses are shared by find, outline and read.
+    Example:
+      find query="fts rebuild" project=threadhop  -> a1b2c3d4/t12.e7  tool_call Edit  2d  threadhop  db.py: "…"
+      outline address=a1b2c3d4/t12  -> one line per event of turn 12
+      read address=a1b2c3d4/t12.e7  -> the full text of that event
+    """
+
+/// Most rows one term's MATCH contributes before scores are summed.
+const TERM_CAP: u64 = 20000
+/// Bytes of matching text shown per hit.
+const SNIPPET: u64 = 160
+/// Most bytes of one hit line, so 50 hits always fit the budget.
+const LINE_MAX: u64 = 420
+
+/// The words and quoted phrases of a query. Words include the words inside phrases;
+/// both are deduplicated case-insensitively. Words without letters or digits are dropped.
+pub fn parse_query(q: str) -> (Vec<str>, Vec<str>) {
+    let words: Vec<str> = []
+    let phrases: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let parts = q.split("\"")
+    for i in 0..parts.len() {
+        let quoted = i % 2 == 1
+        let ws: Vec<str> = []
+        for w in parts[i].split(" ") {
+            for x in w.split("\t") {
+                let t = x.trim()
+                if has_word_byte(t) { ws.push(t) }
+            }
+        }
+        for w in ws {
+            if seen.insert(std.text.ascii_lower_str(w)) { words.push(w.clone()) }
+        }
+        if quoted && ws.len() > 1 { phrases.push(std.text.join(ws, " ")) }
+    }
+    (words, phrases)
+}
+
+fn has_word_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b >= 0x80u8 { return true }
+    }
+    false
+}
+
+@derive(Copy)
+struct Acc {
+    rowid: i64
+    score: f64
+    words: u64
+    phrases: u64
+}
+
+fn better(a: Acc, b: Acc, all: u64) -> Ordering {
+    let a_all = a.words == all
+    let b_all = b.words == all
+    if a_all != b_all { return if a_all { .Less } else { .Greater } }
+    if a.phrases != b.phrases { return if a.phrases > b.phrases { .Less } else { .Greater } }
+    if a.words != b.words { return if a.words > b.words { .Less } else { .Greater } }
+    if a.score != b.score { return if a.score > b.score { .Less } else { .Greater } }
+    if a.rowid != b.rowid { return if a.rowid > b.rowid { .Less } else { .Greater } }
+    .Equal
+}
+
+/// Row IDs of the best `limit` events for the query, best first.
+pub fn rank(mut ix: threadhop.index.Index, words: [str], phrases: [str], f: threadhop.index.EventFilter, limit: u64) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let accs: Vec<Acc> = []
+    let at: Map<i64, u64> = Map.new()
+    for w in words {
+        for sc in ix.match_scores(threadhop.index.quote_term(w), f, TERM_CAP)? {
+            match at.lookup(sc.rowid) {
+                .Some(i) => { accs[i].score += sc.score; accs[i].words += 1 }
+                .None => { at.insert(sc.rowid, accs.len()); accs.push(Acc { rowid: sc.rowid, score: sc.score, words: 1, phrases: 0 }) }
+            }
+        }
+    }
+    for p in phrases {
+        for sc in ix.match_scores(threadhop.index.quote_term(p), f, TERM_CAP)? {
+            if at.lookup(sc.rowid) is .Some(i) { accs[i].phrases += 1 }
+        }
+    }
+    let all = words.len()
+    accs.sort_by { a, b => better(a, b, all) }
+    let out: Vec<i64> = []
+    for a in accs {
+        if out.len() == limit { break }
+        out.push(a.rowid)
+    }
+    out
+}
+
+fn short_of(mut ix: threadhop.index.Index, mut cache: Map<str, str>, id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if cache.get_view(id) is .Some(s) { return s.to_owned() }
+    let s = ix.short_id(id)?
+    cache.insert(id.clone(), s.clone())
+    s
+}
+
+/// The text a hit's snippet comes from: a tool call's one-line abbreviation when it holds
+/// a query word (or there is no query), else its input.
+fn snippet_source(e: threadhop.model.Event, words: [str]) -> str {
+    if e.kind != .ToolCall { return e.text.clone() }
+    let head = threadhop.model.first_line(e.text)
+    if words.is_empty() || head.len() == e.text.len() { return head }
+    let lower = std.text.ascii_lower_str(head)
+    for w in words { if lower.contains(std.text.ascii_lower_str(w)) { return head } }
+    e.text[head.len() + 1..e.text.len()].clone()
+}
+
+fn hit_line(h: threadhop.index.Hit, short: str, words: [str], now_ns: i64) -> str {
+    let e = h.event
+    let project = threadhop.adapters.basename(h.cwd)
+    let files = if e.kind == .ToolCall && e.paths.len() > 0 { "${threadhop.adapters.basename(e.paths[0])}: " } else { "" }
+    let line = "${threadhop.model.event_address(short, e.turn, e.n)}  ${threadhop.tools.kind_label(e)}  ${threadhop.render.age(e.ts, now_ns)}  ${if project.is_empty() { "-" } else { project }}  ${files}\"${threadhop.render.snippet(snippet_source(e, words), words, SNIPPET)}\""
+    threadhop.model.clip(line, LINE_MAX)
+}
+
+pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) -> threadhop.render.Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    let limit = threadhop.render.clamp(a.limit, 1, 50, 10)
+    let f = threadhop.index.EventFilter {}
+    if a.session is .Some(s) { f.session = threadhop.model.first_line(s).trim(); if f.session.contains("/") { f.session = f.session[0..f.session.find("/") ?? 0].clone() } }
+    if a.project is .Some(p) { f.project = p.clone() }
+    if a.harness is .Some(h) { f.harness = h.name() }
+    if a.kind is .Some(ks) { for k in ks { let n = k.kind().name(); if !f.kinds.contains(n) { f.kinds.push(n) } } }
+    if a.tool is .Some(t) { f.tool = t.trim() }
+    if a.path is .Some(p) { f.path = p.clone() }
+    if a.since is .Some(s) {
+        f.since = threadhop.render.parse_since(s, ctx.now_ns) catch { threadhop.render.BadArg { message } => { return threadhop.render.error(message) } }
+    }
+    let query = (a.query ?? "").trim()
+    let (words, phrases) = parse_query(query)
+    if words.is_empty() && f.is_empty() {
+        if !query.is_empty() { return threadhop.render.error("find: query \"${query}\" has no words to search; give letters or digits, or use filters (session, project, harness, kind, tool, path, since)") }
+        return threadhop.render.error("find needs a query or at least one filter (session, project, harness, kind, tool, path, since)")
+    }
+    let hits = if words.is_empty() { ix.recent_hits(f, limit)? } else { ix.hits(rank(mut ix, words.view_of(), phrases.view_of(), f, limit)?.view_of())? }
+    if hits.is_empty() {
+        let hint = if words.is_empty() { "No events match these filters." } else { "No hits. Try fewer or different words, or drop filters." }
+        return threadhop.render.Reply { text: threadhop.render.finish(false, [], ctx, [hint]) }
+    }
+    let page = threadhop.render.Page.new(ctx, 400)
+    let shorts: Map<str, str> = Map.new()
+    let first: str = ""
+    let first_turn: str = ""
+    for h in hits {
+        let short = short_of(mut ix, mut shorts, h.event.session)?
+        if first.is_empty() {
+            first = threadhop.model.event_address(short, h.event.turn, h.event.n)
+            first_turn = threadhop.model.turn_address(short, h.event.turn)
+        }
+        if !page.push(hit_line(h, short, words.view_of(), ctx.now_ns)) { break }
+    }
+    let n = page.lines.len()
+    let last = "${n} ${if n == 1 { "hit" } else { "hits" }}. Read one with read ${first}, or see its turn with outline ${first_turn}."
+    if n == limit { last.push(" More may match: raise limit (max 50) or narrow the search.") }
+    threadhop.render.Reply { text: threadhop.render.finish(true, page.lines.view_of(), ctx, [last]) }
+}

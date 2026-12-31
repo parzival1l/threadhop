@@ -1,0 +1,494 @@
+namespace threadhop.tools
+
+// Tests for find, outline, read and the server's freshness and writer handling, over
+// Claude Code sessions written into a temporary home.
+
+// 2026-06-01T00:00:00Z
+const NOW: i64 = 1780272000_000_000_000
+
+const S1: str = "aaaa0001-0000-4000-8000-000000000001"
+const S2: str = "bbbb0002-0000-4000-8000-000000000002"
+const S3: str = "aaaa0001-ffff-4000-8000-000000000003"
+
+/// A Claude Code transcript being written line by line.
+struct Conv {
+    sid: str
+    cwd: str
+    lines: Vec<str> = []
+    k: u64 = 0
+}
+
+fn js(s: str) -> str { std.json.encode<str>(s) }
+
+fn Conv.next(mut c: Conv) -> str {
+    c.k += 1
+    "${c.sid}-${c.k}"
+}
+
+fn Conv.head(mut c: Conv, kind: str, ts: str) -> str {
+    let u = c.next()
+    "{\"type\":\"${kind}\",\"uuid\":\"${u}\",\"sessionId\":\"${c.sid}\",\"cwd\":${js(c.cwd)},\"timestamp\":\"${ts}\""
+}
+
+fn Conv.prompt(mut c: Conv, ts: str, text: str) {
+    let h = c.head("user", ts)
+    c.lines.push("${h},\"message\":{\"role\":\"user\",\"content\":${js(text)}}}\n")
+}
+
+fn Conv.reply(mut c: Conv, ts: str, text: str) {
+    let h = c.head("assistant", ts)
+    c.lines.push("${h},\"message\":{\"id\":\"m${c.k}\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":${js(text)}}]}}\n")
+}
+
+/// A tool call and its result.
+fn Conv.tool(mut c: Conv, ts: str, name: str, input: str, output: str, err: bool) {
+    let h = c.head("assistant", ts)
+    let id = "toolu_${c.k}"
+    c.lines.push("${h},\"message\":{\"id\":\"m${c.k}\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"${id}\",\"name\":\"${name}\",\"input\":${input}}]}}\n")
+    let r = c.head("user", ts)
+    c.lines.push("${r},\"toolUseResult\":{},\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"${id}\",\"is_error\":${err},\"content\":${js(output)}}]}}\n")
+}
+
+fn Conv.text(c: Conv) -> str { std.text.join(c.lines, "") }
+
+fn projects(home: str) -> str { "${home}/.claude/projects" }
+
+fn session_path(home: str, c: Conv) -> str { "${projects(home)}/-home-dev-x/${c.sid}.jsonl" }
+
+fn write_conv(home: str, c: Conv) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${projects(home)}/-home-dev-x")?
+    std.sys.write_text(session_path(home, c), c.text())?
+}
+
+fn append_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+fn roots(home: str) -> threadhop.index.Roots { threadhop.index.Roots { claude: projects(home) } }
+
+fn cache(home: str) -> str { "${home}/.cache/threadhop/index.db" }
+
+fn open_index(home: str) -> threadhop.index.Index needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let ix = threadhop.index.Index.open(cache(home))?
+    match try ix.refresh(roots(home)) {
+        .Ok(_) => ix,
+        .Err(e) => { threadhop.index.Index.close(move ix); fail e }
+    }
+}
+
+fn ctx(home: str) -> threadhop.render.Ctx { threadhop.render.Ctx { now_ns: NOW, home: home.clone() } }
+
+fn call(mut ix: threadhop.index.Index, tool: str, args: str, home: str) -> threadhop.render.Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    threadhop.server.dispatch(mut ix, tool, args, ctx(home))?
+}
+
+/// The address at the start of each result line that has one.
+fn addrs(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let a = threadhop.model.first_line(l.replace("  ", "\n"))
+        if a.contains("/t") && !a.contains(" ") { out.push(a) }
+    }
+    out
+}
+
+fn last_line(text: str) -> str {
+    let ls = text.lines()
+    if ls.is_empty() { "" } else { ls[ls.len() - 1].clone() }
+}
+
+/// The corpus most tests search.
+///   S1 (web, 2026-05-01): t1 all three words in the prompt, one word repeated in a reply,
+///                         two words repeated in a Bash call; t2 a quoted phrase.
+///   S2 (api, 2026-05-30): an Edit of server.ts.
+fn corpus(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = Conv { sid: S1, cwd: "/home/dev/web" }
+    // A long prompt: BM25 length normalisation favours the short repeated reply on raw score.
+    a.prompt("2026-05-01T10:00:00Z", "How do I fix the alpha beta gamma bug\n${std.text.join(Vec.filled(60, "some filler words here"), " ")}")
+    a.reply("2026-05-01T10:00:01Z", "alpha alpha alpha alpha alpha alpha alpha alpha")
+    a.tool("2026-05-01T10:00:02Z", "Bash", "{\"command\":\"echo beta gamma beta gamma beta gamma\"}", "beta gamma", false)
+    a.reply("2026-05-01T10:00:03Z", "rebuild rebuild then fts fts")
+    a.prompt("2026-05-01T11:00:00Z", "the fts rebuild runs twice\non every startup of the long running server process, which is slow")
+    a.reply("2026-05-01T11:00:01Z", "Fixed.")
+    write_conv(home, a)?
+    let b = Conv { sid: S2, cwd: "/home/dev/api" }
+    b.prompt("2026-05-30T09:00:00Z", "edit the server please")
+    b.tool("2026-05-30T09:00:01Z", "Edit", "{\"file_path\":\"/home/dev/api/src/server.ts\",\"old_string\":\"a\",\"new_string\":\"b\"}", "The file has been updated.", false)
+    b.tool("2026-05-30T09:00:02Z", "Bash", "{\"command\":\"npm test\"}", "1 failed", true)
+    b.reply("2026-05-30T09:00:03Z", "gamma is done")
+    write_conv(home, b)?
+}
+
+test "find: the event with every word ranks first, then quoted phrases" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-find")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let r = call(mut ix, "find", "{\"query\":\"alpha beta gamma\"}", home)?
+        assert !r.is_error
+        assert r.text.starts_with("${threadhop.render.REFERENCE}\n")
+        let hits = addrs(r.text)
+        // The reply repeats one word eight times and the Bash call repeats two; the prompt has all three.
+        assert hits[0] == "aaaa0001/t1.e1"
+        assert hits.contains("aaaa0001/t1.e2")
+        assert hits.contains("aaaa0001/t1.e3")
+        assert last_line(r.text).starts_with("${hits.len()} hits. Read one with read aaaa0001/t1.e1, or see its turn with outline aaaa0001/t1.")
+        // Both events hold both words; the quoted phrase ranks the one with them in order first.
+        let p = addrs(call(mut ix, "find", "{\"query\":\"\\\"fts rebuild\\\"\"}", home)?.text)
+        assert p[0] == "aaaa0001/t2.e1"
+        assert p[1] == "aaaa0001/t1.e5"
+        // The snippet comes from the text and shows the match.
+        let s = call(mut ix, "find", "{\"query\":\"server.ts\"}", home)?.text
+        assert s.contains("\nbbbb0002/t1.e2  tool_call Edit  1d  api  server.ts: \"Editing server.ts\"\n")
+    }
+}
+
+test "find: filters exclude what they should" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-find")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let all = addrs(call(mut ix, "find", "{\"query\":\"gamma\"}", home)?.text)
+        assert all.len() == 4
+        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"kind\":[\"tool_call\"]}", home)?.text) == ["aaaa0001/t1.e3"]
+        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"kind\":[\"reply\",\"prompt\"]}", home)?.text).len() == 2
+        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"project\":\"api\"}", home)?.text) == ["bbbb0002/t1.e6"]
+        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"session\":\"aaaa0001/t1\"}", home)?.text).len() == 3
+        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"since\":\"7d\"}", home)?.text) == ["bbbb0002/t1.e6"]
+        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"since\":\"2026-05-02\"}", home)?.text) == ["bbbb0002/t1.e6"]
+        let none = call(mut ix, "find", "{\"query\":\"gamma\",\"harness\":\"codex\"}", home)?
+        assert !none.is_error
+        assert none.text.starts_with("No hits.")
+        assert !none.text.contains(threadhop.render.REFERENCE)
+        // Tool names match case-insensitively; results carry their call's tool.
+        assert addrs(call(mut ix, "find", "{\"tool\":\"bash\"}", home)?.text) == ["bbbb0002/t1.e5", "bbbb0002/t1.e4", "aaaa0001/t1.e4", "aaaa0001/t1.e3"]
+        assert addrs(call(mut ix, "find", "{\"path\":\"server.ts\"}", home)?.text) == ["bbbb0002/t1.e2"]
+        assert addrs(call(mut ix, "find", "{\"query\":\"edit\",\"path\":\"nothing.py\"}", home)?.text).is_empty()
+    }
+}
+
+test "find: without a query, newest first; limits clamp; empty calls are errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-find")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let recent = addrs(call(mut ix, "find", "{\"project\":\"web\",\"kind\":[\"prompt\",\"reply\"]}", home)?.text)
+        assert recent == ["aaaa0001/t2.e2", "aaaa0001/t2.e1", "aaaa0001/t1.e5", "aaaa0001/t1.e2", "aaaa0001/t1.e1"]
+        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"limit\":0}", home)?.text).len() == 1
+        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"limit\":-4}", home)?.text).len() == 1
+        let many = call(mut ix, "find", "{\"query\":\"gamma\",\"limit\":100000}", home)?
+        assert !many.is_error
+        assert addrs(many.text).len() == 4
+        let two = call(mut ix, "find", "{\"query\":\"gamma\",\"limit\":2}", home)?.text
+        assert addrs(two).len() == 2
+        assert last_line(two).contains("More may match: raise limit (max 50)")
+        let empty = call(mut ix, "find", "{}", home)?
+        assert empty.is_error
+        assert empty.text.contains("needs a query or at least one filter")
+        assert call(mut ix, "find", "{\"query\":\"--- ...\"}", home)?.is_error
+        let bad_since = call(mut ix, "find", "{\"query\":\"gamma\",\"since\":\"soon\"}", home)?
+        assert bad_since.is_error
+        assert bad_since.text.starts_with("since:")
+        let bad = call(mut ix, "find", "{\"query\":\"gamma\",\"bogus\":1}", home)?
+        assert bad.is_error
+        assert bad.text.starts_with("find: bad arguments:")
+        assert call(mut ix, "find", "{\"query\":\"gamma\",\"kind\":[\"answer\"]}", home)?.is_error
+    }
+}
+
+test "address errors name the nearest valid address or the matching sessions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-addr")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let c = Conv { sid: S3, cwd: "/home/dev/web" }
+        c.prompt("2026-05-02T10:00:00Z", "third session")
+        write_conv(home, c)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        // S1 and S3 share 9 characters, so their addresses grow to 10.
+        let amb = call(mut ix, "read", "{\"address\":\"aaaa0001\"}", home)?
+        assert amb.is_error
+        assert amb.text.contains("matches more than one session")
+        assert amb.text.contains("aaaa0001-0  claude  web  \"How do I fix the alpha beta gamma bug\"")
+        assert amb.text.contains("aaaa0001-f  claude  web  \"third session\"")
+        let unknown = call(mut ix, "outline", "{\"address\":\"aaaa0009/t1\"}", home)?
+        assert unknown.is_error
+        assert unknown.text.contains("unknown session \"aaaa0009\"; nearest: aaaa0001-")
+        let turn = call(mut ix, "read", "{\"address\":\"aaaa0001-0/t9\"}", home)?
+        assert turn.is_error
+        assert turn.text == "aaaa0001-0/t9 does not exist: the session has 2 turns; nearest: aaaa0001-0/t2"
+        let ev = call(mut ix, "read", "{\"address\":\"aaaa0001-0/t2.e7\"}", home)?
+        assert ev.text == "aaaa0001-0/t2.e7 does not exist: turn 2 has 2 events; nearest: aaaa0001-0/t2.e2"
+        let off = call(mut ix, "read", "{\"address\":\"aaaa0001-0/t2.e2@6\"}", home)?
+        assert off.is_error
+        assert off.text.contains("past the end of the event (6 bytes); nearest: aaaa0001-0/t2.e2")
+        let syntax = call(mut ix, "read", "{\"address\":\"aaaa0001-0/x2\"}", home)?
+        assert syntax.is_error
+        assert syntax.text.contains("expected 't' after '/'")
+        let missing = call(mut ix, "read", "{}", home)?
+        assert missing.is_error
+        assert missing.text.starts_with("read: bad arguments:")
+        // A full ID resolves; a range end past the last turn is clamped.
+        assert !call(mut ix, "read", "{\"address\":\"${S1}/t1-99\"}", home)?.is_error
+        // Every address a result prints resolves.
+        for a in addrs(call(mut ix, "find", "{\"query\":\"session gamma\"}", home)?.text) {
+            assert !call(mut ix, "read", "{\"address\":\"${a}\"}", home)?.is_error
+        }
+    }
+}
+
+test "read: kinds, tool and path filters; tool calls show one line unless named" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let t = call(mut ix, "read", "{\"address\":\"bbbb0002/t1\"}", home)?.text
+        assert t == "${threadhop.render.REFERENCE}\nbbbb0002/t1.e1  prompt  edit the server please\nbbbb0002/t1.e2  tool_call Edit  Editing server.ts\nbbbb0002/t1.e4  tool_call Bash  $ npm test\nbbbb0002/t1.e6  reply  gamma is done"
+        let named = call(mut ix, "read", "{\"address\":\"bbbb0002/t1.e2\"}", home)?.text
+        assert named.contains("bbbb0002/t1.e2  tool_call Edit  Editing server.ts\n{")
+        assert named.contains("\"file_path\":\"/home/dev/api/src/server.ts\"")
+        assert addrs(call(mut ix, "read", "{\"address\":\"bbbb0002/t1\",\"tool\":\"BASH\"}", home)?.text) == ["bbbb0002/t1.e4", "bbbb0002/t1.e5"]
+        assert addrs(call(mut ix, "read", "{\"address\":\"bbbb0002/t1\",\"path\":\"server.ts\"}", home)?.text) == ["bbbb0002/t1.e2", "bbbb0002/t1.e3"]
+        assert addrs(call(mut ix, "read", "{\"address\":\"bbbb0002/t1\",\"include\":[\"tool_result\"]}", home)?.text) == ["bbbb0002/t1.e3", "bbbb0002/t1.e5"]
+        assert call(mut ix, "read", "{\"address\":\"bbbb0002/t1\",\"include\":[\"tool_result\"]}", home)?.text.contains("bbbb0002/t1.e5  tool_result Bash ✗  1 failed")
+        let none = call(mut ix, "read", "{\"address\":\"bbbb0002/t1\",\"include\":[\"thinking\"]}", home)?
+        assert none.text == "No events at bbbb0002/t1 match include=[thinking]."
+        // A session reads its turns oldest first.
+        let s = addrs(call(mut ix, "read", "{\"address\":\"aaaa0001\",\"include\":[\"prompt\"]}", home)?.text)
+        assert s == ["aaaa0001/t1.e1", "aaaa0001/t2.e1"]
+    }
+}
+
+fn reply_text(n: u64) -> str {
+    // Mixed widths so cuts land next to multi-byte characters.
+    let s: str = ""
+    let i: u64 = 0
+    while s.len() < n {
+        s.push(if i % 7 == 3 { "é" } else if i % 11 == 5 { "→" } else { "${i % 10}" })
+        i += 1
+    }
+    s
+}
+
+/// The text a `read` result shows for one named event, and the next cut marker's address.
+fn piece(out: str) -> (str, str) {
+    let body = out[threadhop.render.REFERENCE.len() + 1..out.len()].clone()
+    let start = (body.find("  reply  ") ?? 0) + "  reply  ".len()
+    let rest = body[start..body.len()].clone()
+    match try rest.find(" [cut: read ") {
+        .Ok(i) => {
+            let marker = rest[i + " [cut: read ".len()..rest.len() - 1].clone()
+            (rest[0..i].clone(), marker)
+        }
+        .Err(_) => (rest, ""),
+    }
+}
+
+test "read: cut markers resume exactly where the text was cut" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-cut")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let long = reply_text(1700)
+        let c = Conv { sid: S1, cwd: "/home/dev/web" }
+        c.prompt("2026-05-01T10:00:00Z", "tell me a lot")
+        c.reply("2026-05-01T10:00:01Z", long)
+        write_conv(home, c)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        // In a turn read the reply is cut at 500 bytes (on a character boundary).
+        let turn = call(mut ix, "read", "{\"address\":\"aaaa0001/t1\"}", home)?.text
+        let cut = long.floor_char_boundary(500)
+        assert turn.contains("aaaa0001/t1.e2  reply  ${long[0..cut]} [cut: read aaaa0001/t1.e2@${cut}]")
+        // Following the markers rebuilds the text exactly.
+        let got: str = ""
+        let next = "aaaa0001/t1.e2"
+        let calls: u64 = 0
+        while !next.is_empty() {
+            let r = call(mut ix, "read", "{\"address\":\"${next}\",\"max_chars_per_event\":300}", home)?
+            assert !r.is_error
+            let (text, marker) = piece(r.text)
+            got.push(text)
+            if !marker.is_empty() { assert marker.ends_with(" max_chars_per_event=300"); next = threadhop.model.first_line(marker.replace(" ", "\n")) } else { next = "" }
+            calls += 1
+        }
+        assert got == long
+        assert calls == 6
+        // max_chars_per_event clamps to 100..20000.
+        let small = call(mut ix, "read", "{\"address\":\"aaaa0001/t1.e2\",\"max_chars_per_event\":1}", home)?.text
+        assert small.contains("[cut: read aaaa0001/t1.e2@${long.floor_char_boundary(100)} max_chars_per_event=100]")
+        let big = call(mut ix, "read", "{\"address\":\"aaaa0001/t1.e2\",\"max_chars_per_event\":99999999}", home)?.text
+        assert !big.contains("[cut:")
+    }
+}
+
+/// A one-turn session: a prompt, then replies of the given sizes.
+fn sized_session(home: str, sizes: [u64]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = Conv { sid: S1, cwd: "/home/dev/web" }
+    c.prompt("2026-05-01T10:00:00Z", "p")
+    for i in 0..sizes.len() { c.reply("2026-05-01T10:00:0${i}Z", std.text.join(Vec.filled(sizes[i], "${i}"), "")) }
+    write_conv(home, c)?
+}
+
+fn read_sized(sizes: [u64], args: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("th-budget")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let home = dir.path()
+    sized_session(home, sizes)?
+    let ix = open_index(home)?
+    defer threadhop.index.Index.close(move ix)
+    call(mut ix, "read", args, home)?.text
+}
+
+test "read: a result of exactly 30,000 bytes is whole; one byte more is cut and resumes" {
+    provide { std.sys.Host } {
+        let args = "{\"address\":\"aaaa0001/t1\",\"include\":[\"reply\"],\"max_chars_per_event\":20000}"
+        let probe = read_sized([9000, 9000, 9000, 10], args)?
+        let pad = threadhop.render.BUDGET - probe.len()
+        let exact = read_sized([9000, 9000, 9000, 10 + pad], args)?
+        assert exact.len() == threadhop.render.BUDGET
+        assert !exact.contains("Cut at")
+        assert addrs(exact).len() == 4
+        let dir = std.r#test.TempDir.with_prefix("th-budget")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        sized_session(home, [9000, 9000, 9000, 11 + pad])?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let over = call(mut ix, "read", args, home)?.text
+        assert over.len() <= threadhop.render.BUDGET
+        assert addrs(over) == ["aaaa0001/t1.e2", "aaaa0001/t1.e3", "aaaa0001/t1.e4"]
+        assert last_line(over) == "Cut at the size limit. Continue with: read aaaa0001/t1.e5-t1 include=[reply] max_chars_per_event=20000"
+        let rest = call(mut ix, "read", "{\"address\":\"aaaa0001/t1.e5-t1\",\"include\":[\"reply\"],\"max_chars_per_event\":20000}", home)?.text
+        assert addrs(rest) == ["aaaa0001/t1.e5"]
+        assert rest.contains(std.text.join(Vec.filled(11 + pad, "3"), ""))
+        assert !rest.contains("Cut at")
+        // A session read keeps the newest whole turns and names the earlier ones.
+        let c = Conv { sid: S1, cwd: "/home/dev/web" }
+        for t in 0..8 {
+            c.prompt("2026-05-01T1${t}:00:00Z", "turn ${t}")
+            c.reply("2026-05-01T1${t}:00:01Z", std.text.join(Vec.filled(6000, "r"), ""))
+        }
+        append_file(session_path(home, c), c.text())?
+        let _ = ix.refresh(roots(home))?
+        let sess = call(mut ix, "read", "{\"address\":\"aaaa0001\",\"max_chars_per_event\":20000}", home)?.text
+        assert sess.len() <= threadhop.render.BUDGET
+        let got = addrs(sess)
+        assert got[got.len() - 1] == "aaaa0001/t9.e2"
+        assert got[0].ends_with(".e1")
+        assert last_line(sess).starts_with("Earlier turns: read aaaa0001/t1-")
+        assert last_line(sess).ends_with(" max_chars_per_event=20000")
+    }
+}
+
+test "outline: sessions, a session's turns, and events cut with an exact resume" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-outline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let list = call(mut ix, "outline", "{}", home)?.text
+        assert list.contains("bbbb0002  claude  /home/dev/api  updated 1d ago  1 turn  \"edit the server please\"\naaaa0001  claude  /home/dev/web  updated 30d ago  2 turns  \"How do I fix the alpha beta gamma bug\"")
+        assert last_line(list) == "2 of 2 sessions. See one with outline bbbb0002."
+        let one = call(mut ix, "outline", "{\"limit\":0}", home)?.text
+        assert addrs(one).is_empty()
+        assert last_line(one).starts_with("1 of 2 sessions.")
+        assert call(mut ix, "outline", "{\"harness\":\"opencode\"}", home)?.text == "No sessions match these filters."
+        assert call(mut ix, "outline", "{\"project\":\"api\"}", home)?.text.contains("1 of 1 sessions.")
+        let sess = call(mut ix, "outline", "{\"address\":\"aaaa0001\",\"limit\":1}", home)?.text
+        assert addrs(sess) == ["aaaa0001/t2"]
+        assert sess.contains("aaaa0001/t2  \"the fts rebuild runs twice\"  \"Fixed.\"")
+        assert sess.contains("Earlier turns: outline aaaa0001/t1-1")
+        let turn = call(mut ix, "outline", "{\"address\":\"bbbb0002/t1\"}", home)?.text
+        assert turn.contains("bbbb0002/t1.e5  tool_result Bash ✗  \"1 failed\"  8 B")
+        assert addrs(turn).len() == 6
+        // A turn with more events than fit: the cut names the first event left out.
+        let c = Conv { sid: "cccc0003-0000-4000-8000-000000000003", cwd: "/home/dev/big" }
+        c.prompt("2026-05-31T10:00:00Z", "run everything")
+        for i in 0..260 { c.tool("2026-05-31T10:00:01Z", "Bash", "{\"command\":\"make target-number-${i} --with-a-fairly-long-flag\"}", "ok ${i}", i % 5 == 0) }
+        write_conv(home, c)?
+        let _ = ix.refresh(roots(home))?
+        let first = call(mut ix, "outline", "{\"address\":\"cccc0003/t1\"}", home)?.text
+        assert first.len() <= threadhop.render.BUDGET
+        let a = addrs(first)
+        let last = last_line(first)
+        assert last.starts_with("Cut at the size limit. Continue with: outline cccc0003/t1.e")
+        let resume = last["Cut at the size limit. Continue with: outline ".len()..last.len()].clone()
+        let second = call(mut ix, "outline", "{\"address\":\"${resume}\"}", home)?.text
+        let all = a.clone()
+        for x in addrs(second) { all.push(x.clone()) }
+        assert all.len() == 521
+        for i in 0..all.len() { assert all[i] == "cccc0003/t1.e${i + 1}" }
+    }
+}
+
+test "server: refreshes at most once a second and sees appended events after that" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let srv = threadhop.server.Server.new(cache(home), roots(home))
+        defer threadhop.server.Server.close(move srv)
+        let q = "{\"query\":\"zebra\"}"
+        assert srv.call("find", q, NOW, home).text.starts_with("No hits.")
+        assert srv.is_writer()
+        let c = Conv { sid: S2, cwd: "/home/dev/api", k: 100 }
+        c.prompt("2026-05-31T09:00:00Z", "a zebra appears")
+        append_file("${projects(home)}/-home-dev-x/${S2}.jsonl", c.text())?
+        // Within the throttle window the index is not checked again.
+        assert srv.call("find", q, NOW + 900_000_000, home).text.starts_with("No hits.")
+        let after = srv.call("find", q, NOW + 1_100_000_000, home)
+        assert addrs(after.text) == ["bbbb0002/t2.e1"]
+        assert !after.text.contains("Note:")
+    }
+}
+
+test "server: a second server reads read-only, says so, and takes over the writer later" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let one = threadhop.server.Server.new(cache(home), roots(home))
+        let two = threadhop.server.Server.new(cache(home), roots(home))
+        defer threadhop.server.Server.close(move two)
+        let q = "{\"query\":\"zebra\"}"
+        assert one.call("find", "{\"query\":\"gamma\"}", NOW, home).text.contains("aaaa0001/t1.e1")
+        let r = two.call("find", "{\"query\":\"gamma\"}", NOW, home)
+        assert !r.is_error
+        assert !two.is_writer()
+        assert r.text.contains("aaaa0001/t1.e1")
+        assert r.text.contains("Note: another ThreadHop server is updating the index")
+        // The writer ingests new lines; the reader sees them once committed.
+        let c = Conv { sid: S2, cwd: "/home/dev/api", k: 100 }
+        c.prompt("2026-05-31T09:00:00Z", "a zebra appears")
+        assert (try append_file("${projects(home)}/-home-dev-x/${S2}.jsonl", c.text())).is_ok()
+        assert addrs(one.call("find", q, NOW + 2_000_000_000, home).text) == ["bbbb0002/t2.e1"]
+        assert addrs(two.call("find", q, NOW + 2_000_000_000, home).text) == ["bbbb0002/t2.e1"]
+        // When the writer goes away the reader takes over and stops adding the note.
+        threadhop.server.Server.close(move one)
+        let later = two.call("find", q, NOW + 4_000_000_000, home)
+        assert two.is_writer()
+        assert !later.text.contains("Note:")
+        assert addrs(later.text) == ["bbbb0002/t2.e1"]
+    }
+}
