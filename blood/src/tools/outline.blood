@@ -1,0 +1,129 @@
+namespace threadhop.tools.outline
+
+// `outline`: the shape of something without its content. No address lists sessions,
+// a session lists its last turns (stored outline lines), a turn or range lists its events.
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct Args {
+    /// A session, turn (tN), range (tA-B) or span (tN.eM-tB) address. Omit to list sessions.
+    pub address: Option<str> = .None
+    /// Session list only: substring of the working directory.
+    pub project: Option<str> = .None
+    /// Session list only: source harness.
+    pub harness: Option<threadhop.tools.HarnessArg> = .None
+    /// Session list only: updated this recently: 30m, 12h, 7d, 2w, or an ISO date.
+    pub since: Option<str> = .None
+    /// Sessions to list, or a session's last turns to show, 1-100 (default 30).
+    pub limit: Option<i64> = .None
+}
+
+pub const DESCRIPTION: str = """
+    Show the shape of sessions without their content. No address: sessions newest first. A session: one line per turn (prompt, tools and files, ✗/✓ outcomes, last reply). A turn or range: one line per event with its size. Addresses are shared by find, outline and read.
+    Example:
+      find query="fts rebuild"  -> a1b2c3d4/t12.e7  tool_call Edit  2d  threadhop  db.py: "…"
+      outline address=a1b2c3d4/t12  -> one line per event of turn 12
+      read address=a1b2c3d4/t12.e7  -> the full text of that event
+    """
+
+/// Most bytes of a session or turn line, so 100 of them fit the budget.
+const LINE_MAX: u64 = 260
+
+fn title_of(mut ix: threadhop.index.Index, s: threadhop.model.Session) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let t = if s.title.is_empty() { threadhop.tools.first_text_line(ix.first_prompt(s.id)?) } else { threadhop.model.first_line(s.title) }
+    threadhop.model.clip(t, 80)
+}
+
+fn session_line(mut ix: threadhop.index.Index, s: threadhop.model.Session, short: str, ctx: threadhop.render.Ctx) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cwd = if s.cwd.is_empty() { "-" } else { threadhop.render.home_path(s.cwd, ctx.home) }
+    let turns = if s.turn_count == 1 { "1 turn" } else { "${s.turn_count} turns" }
+    let line = "${short}  ${s.harness.name()}  ${cwd}  updated ${threadhop.render.age(s.updated_at, ctx.now_ns)} ago  ${turns}  \"${title_of(mut ix, s)?}\""
+    threadhop.model.clip(line, LINE_MAX)
+}
+
+/// One line per event: address, label and a short summary with the text's size.
+pub fn event_line(e: threadhop.model.Event, short: str) -> str {
+    let addr = threadhop.model.event_address(short, e.turn, e.n)
+    let summary = match e.kind {
+        .ToolCall => threadhop.model.clip(threadhop.model.first_line(e.text), 120),
+        .ToolResult => "\"${threadhop.model.clip(threadhop.tools.first_text_line(e.text), 70)}\"",
+        _ => "\"${threadhop.model.clip(threadhop.tools.first_text_line(e.text), 90)}\"",
+    }
+    let line = "${addr}  ${threadhop.tools.kind_label(e)}  ${summary}"
+    if e.kind != .ToolCall { line.push("  ${threadhop.tools.size_text(e.text.len())}") }
+    threadhop.model.clip(line, LINE_MAX)
+}
+
+pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) -> threadhop.render.Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    let limit = threadhop.render.clamp(a.limit, 1, 100, 30)
+    let input = (a.address ?? "").trim()
+    if input.is_empty() { return list_sessions(mut ix, a, limit, ctx)? }
+    let r = threadhop.tools.resolve(mut ix, input) catch {
+        threadhop.model.AddressError { message } => { return threadhop.render.error(message) }
+        _ => ?
+    }
+    let short = r.short.clone()
+    let last: Vec<str> = []
+    if r.address.target is .Session {
+        let page = threadhop.render.Page.new(ctx, 300)
+        let s = r.session
+        let head = session_line(mut ix, s, short, ctx)?
+        let skipped = ix.skipped(s.source_path)?
+        if skipped > 0 { head.push("  ${skipped} records skipped") }
+        let _ = page.push(head)
+        let from = if s.turn_count > limit { s.turn_count - limit + 1 } else { 1 }
+        let turns = ix.turns_range(s.id, from, s.turn_count)?
+        // Newest last: when the page runs out, drop the oldest turns, not the newest.
+        let lines: Vec<str> = []
+        for t in turns { lines.push(threadhop.model.clip("${threadhop.model.turn_address(short, t.n)}  ${t.outline_line}", LINE_MAX)) }
+        let skip: u64 = 0
+        let total: u64 = 0
+        for l in lines { total += l.len() + 1 }
+        while skip < lines.len() && !page.fits(total - 1) { total -= lines[skip].len() + 1; skip += 1 }
+        for i in skip..lines.len() { let _ = page.push(lines[i]) }
+        let shown_from = from + skip
+        if shown_from > 1 { last.push("Earlier turns: outline ${short}/t1-${shown_from - 1}") }
+        if s.turn_count > 0 { last.push("Read a turn with read ${threadhop.model.turn_address(short, s.turn_count)}") }
+        return threadhop.render.Reply { text: threadhop.render.finish(true, page.lines.view_of(), ctx, last.view_of()) }
+    }
+    // A turn, range, span or event: one line per event (an event address shows its turn).
+    let sp = r.span
+    let first_n = if r.address.target is .Event { .. } { 1 } else { sp.n }
+    let hint = "Read an event with read ${short}/t${sp.turn}.e${first_n}, or whole turns with read ${short}/t${sp.turn}${if sp.to > sp.turn { "-${sp.to}" } else { "" }}"
+    let page = threadhop.render.Page.new(ctx, hint.len() + 1)
+    let resume = threadhop.render.Resume { pre: "Cut at the size limit. Continue with: outline ${short}/", to: sp.to, post: "" }
+    let cut: Option<str> = .None
+    for t in sp.turn..sp.to + 1 {
+        let from = if t == sp.turn { first_n } else { 1 }
+        for e in ix.events_span(r.session.id, t, from, t)? {
+            if !page.push_tagged(event_line(e, short), e.turn, e.n) { cut = .Some(page.cut(e.turn, e.n, resume)); break }
+        }
+        if cut.is_some() { break }
+    }
+    last.push(cut ?? hint)
+    threadhop.render.Reply { text: threadhop.render.finish(true, page.lines.view_of(), ctx, last.view_of()) }
+}
+
+fn list_sessions(mut ix: threadhop.index.Index, a: Args, limit: u64, ctx: threadhop.render.Ctx) -> threadhop.render.Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    let since: str = ""
+    if a.since is .Some(s) {
+        since = threadhop.render.parse_since(s, ctx.now_ns) catch { threadhop.render.BadArg { message } => { return threadhop.render.error(message) } }
+    }
+    let harness = if a.harness is .Some(h) { h.name() } else { "" }
+    let (sessions, total) = ix.list_sessions(a.project ?? "", harness, since, limit)?
+    if sessions.is_empty() {
+        let msg = if total == 0 && a.project.is_none() && a.harness.is_none() && a.since.is_none() { "No sessions are indexed yet." } else { "No sessions match these filters." }
+        return threadhop.render.Reply { text: threadhop.render.finish(false, [], ctx, [msg]) }
+    }
+    let page = threadhop.render.Page.new(ctx, 300)
+    let first: str = ""
+    for s in sessions {
+        let short = ix.short_id(s.id)?
+        if first.is_empty() { first = short.clone() }
+        if !page.push(session_line(mut ix, s, short, ctx)?) { break }
+    }
+    let n = page.lines.len()
+    let last = "${n} of ${total} sessions. See one with outline ${first}."
+    if total > n { last.push(" Older ones: raise limit (max 100) or filter with project, harness or since.") }
+    threadhop.render.Reply { text: threadhop.render.finish(true, page.lines.view_of(), ctx, [last]) }
+}

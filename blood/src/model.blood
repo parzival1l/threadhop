@@ -109,14 +109,19 @@ pub fn clip(s: str, max: u64) -> str {
 //   a1b2c3d4/t12          turn 12
 //   a1b2c3d4/t10-14       turns 10 to 14
 //   a1b2c3d4/t12.e4       event 4 of turn 12
-//   a1b2c3d4/t12.e4@2000  event 4, starting at character 2000
+//   a1b2c3d4/t12.e4@2000  event 4, starting at byte 2000 of its text
+//   a1b2c3d4/t12.e4-t14   from event 4 of turn 12 through the end of turn 14
+//                         (cut markers use this to resume a read or outline mid-turn)
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
 pub enum Target {
     Session,
     Turns { from: u64, to: u64 },
+    /// `at` is a byte offset into the event's text.
     Event { turn: u64, n: u64, at: u64 },
+    /// From event `n` of `turn` through the last event of turn `to`.
+    Span { turn: u64, n: u64, to: u64 },
 }
 
 @derive(Eq, Show)
@@ -130,7 +135,7 @@ pub struct AddressError {
     pub message: str
 }
 
-const ADDRESS_FORMS: str = "expected SESSION, SESSION/tN, SESSION/tA-B, SESSION/tN.eM or SESSION/tN.eM@OFFSET"
+const ADDRESS_FORMS: str = "expected SESSION, SESSION/tN, SESSION/tA-B, SESSION/tN.eM, SESSION/tN.eM@OFFSET or SESSION/tN.eM-tB"
 
 fn bad_address(input: str, why: str) -> AddressError {
     AddressError { message: "bad address \"${input}\": ${why}; ${ADDRESS_FORMS}" }
@@ -179,6 +184,13 @@ pub fn Address.parse(input: str) -> Address fails { AddressError } {
         let (n, after_n) = read_number(rest, after_turn + 2, input, "event")?
         if n == 0 { fail bad_address(input, "events count from 1") }
         if after_n == rest.len() { return Address { session, target: .Event { turn, n, at: 0 } } }
+        if rest.byte(after_n) == '-' {
+            if after_n + 1 >= rest.len() || rest.byte(after_n + 1) != 't' { fail bad_address(input, "expected 't' after '-' in an event span (tN.eM-tB)") }
+            let (to, after_to) = read_number(rest, after_n + 2, input, "span end turn")?
+            if after_to != rest.len() { fail bad_address(input, "unexpected text after event span") }
+            if to < turn { fail bad_address(input, "span end turn ${to} is before its start turn ${turn}") }
+            return Address { session, target: .Span { turn, n, to } }
+        }
         if rest.byte(after_n) != '@' { fail bad_address(input, "unexpected text after event number") }
         let (at, after_at) = read_number(rest, after_n + 1, input, "offset")?
         if after_at != rest.len() { fail bad_address(input, "unexpected text after offset") }
@@ -193,6 +205,7 @@ pub fn Address.format(a: Address) -> str {
         .Session => a.session.clone(),
         .Turns { from, to } => if from == to { "${a.session}/t${from}" } else { "${a.session}/t${from}-${to}" },
         .Event { turn, n, at } => if at == 0 { "${a.session}/t${turn}.e${n}" } else { "${a.session}/t${turn}.e${n}@${at}" },
+        .Span { turn, n, to } => "${a.session}/t${turn}.e${n}-t${to}",
     }
 }
 

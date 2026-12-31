@@ -63,8 +63,10 @@ pub linear struct Index {
     db: bsqlite.Database
 }
 
-/// `~/.cache/threadhop/index.db`.
+/// `$XDG_CACHE_HOME/threadhop/index.db`, else `~/.cache/threadhop/index.db`.
 pub fn default_path() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !xdg.is_empty() { return "${xdg}/threadhop/index.db" }
     let home = std.sys.Env.var("HOME") ?? "."
     "${home}/.cache/threadhop/index.db"
 }
@@ -88,7 +90,8 @@ pub fn Roots.default() -> Roots needs { std.sys.Env } {
 }
 
 /// Opens (creating when missing) the cache at `path`. A cache that cannot be opened or was
-/// built by another schema version is deleted and rebuilt.
+/// built by another schema version is deleted and rebuilt. A busy (locked) cache fails
+/// with `Busy` and is left alone.
 pub fn Index.open(path: str) -> Index needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
     let dir = std.path.parent(path) ?? "."
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
@@ -96,7 +99,7 @@ pub fn Index.open(path: str) -> Index needs { std.sys.Fs } fails { bsqlite.Error
     match move first {
         .Ok(.Some(db)) => return Index { db },
         .Ok(.None) => (),
-        .Err(_) => (),
+        .Err(e) => if e is .Busy { fail e },
     }
     remove_db_files(path)
     match open_current(path, dir)? {
