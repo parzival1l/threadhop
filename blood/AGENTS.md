@@ -9,3 +9,10 @@ Blood package for the read-only session-search MCP server. `SPEC.md` is the cont
 - Server binary: `blood build threadhop.server.main --release -o <out>`. End-to-end check: `tests/e2e.sh [<binary>]` (builds one when omitted; needs `jq`).
 - New harness adapter: read the ADAPTER INTERFACE comment in `src/adapters/adapter.blood`, then add one arm in `read_source` and one in `discover` in `src/index.blood`.
 - Tests use `std.r#test.TempDir` for every file they write. Never read or write real `~/.claude`, `~/.codex` or OpenCode data.
+
+## Synthetic history (`bench/`)
+
+- `python3 bench/gen_history.py --home /tmp/th-home --events N --golden` writes all four harnesses into a fake HOME; `python3 bench/check_gen.py --home /tmp/th-home --golden-ref bench/golden.json` validates it.
+- End-to-end tests assert against `bench/golden.json` (fixed IDs, terms and positions; independent of `--seed`/`--events`). If you change golden content, regenerate it with the default `--end` and commit it.
+- When an adapter's reading of a format differs from `check_gen.py`'s reference reader, fix whichever one disagrees with the format research, and keep the two in step.
+- `bench/run_bench.py` is a stub until the server binary exists; see `bench/README.md`.
