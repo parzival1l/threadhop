@@ -1,0 +1,296 @@
+namespace threadhop.adapters.opencode
+
+// Fixture databases are built at runtime with the bsqlite writer in a temporary directory.
+// The DDL is the subset of `packages/core/src/session/sql.ts` (opencode `dev` @ 01ee7cf7)
+// that the adapter reads, with the same names, keys and indexes.
+
+const DDL: str = r#"
+PRAGMA journal_mode=WAL;
+CREATE TABLE project(id TEXT PRIMARY KEY);
+CREATE TABLE session_v2(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, workspace_id TEXT, parent_id TEXT, fork_session_id TEXT, slug TEXT NOT NULL, directory TEXT NOT NULL, title TEXT, version TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER);
+CREATE INDEX session_v2_parent_time_updated_idx ON session_v2(parent_id, time_updated);
+CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message(session_id, seq);
+CREATE INDEX session_message_session_type_seq_idx ON session_message(session_id, type, seq);
+INSERT INTO project VALUES ('prj_1');
+"#
+
+const PART_DDL: str = r#"
+CREATE TABLE session_part(message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(message_id, ordinal));
+CREATE INDEX session_part_session_message_idx ON session_part(session_id, message_id, ordinal);
+"#
+
+/// Split layout (current `dev`): assistant content in `session_part`, plus one legacy inline
+/// row, a subagent session, an ignored synthetic message, an unknown type and a malformed row.
+/// Rows are inserted out of `seq`/`ordinal` order on purpose.
+const SPLIT_ROWS: str = r#"
+INSERT INTO session_v2(id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('ses_main', 'prj_1', 'fix-test', '/home/dev/proj', 'Fix failing test', '2.0.0', 1796112000000, 1796112030000);
+INSERT INTO session_v2(id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) VALUES ('ses_child', 'prj_1', 'ses_main', 'child', '/home/dev/proj', 'SUBAGENT', '2.0.0', 1796112002000, 1796112003000);
+INSERT INTO session_message VALUES ('msg_04', 'ses_main', 'user', 4, 1796112020000, 1796112020000, '{"text":"<system-reminder>PLUMBING</system-reminder>now commit","time":{"created":1796112020000}}');
+INSERT INTO session_message VALUES ('msg_01', 'ses_main', 'user', 1, 1796112000000, 1796112000000, '{"text":"Fix the failing test","time":{"created":1796112000000}}');
+INSERT INTO session_message VALUES ('msg_02', 'ses_main', 'assistant', 2, 1796112001000, 1796112008000, '{"agent":"build","model":{"id":"m","providerID":"p"},"content":[],"finish":"stop","time":{"created":1796112001000,"completed":1796112008000}}');
+INSERT INTO session_message VALUES ('msg_03', 'ses_main', 'idle', 3, 1796112008000, 1796112008000, '{"outcome":"succeeded","time":{"created":1796112008000}}');
+INSERT INTO session_message VALUES ('msg_05', 'ses_main', 'synthetic', 5, 1796112020500, 1796112020500, '{"text":"SYNTHETIC notice","time":{"created":1796112020500}}');
+INSERT INTO session_message VALUES ('msg_06', 'ses_main', 'assistant', 6, 1796112021000, 1796112022000, '{"agent":"build","model":{"id":"m","providerID":"p"},"content":[{"type":"text","text":"Committed."}],"finish":"stop","time":{"created":1796112021000,"completed":1796112022000}}');
+INSERT INTO session_message VALUES ('msg_07', 'ses_main', 'brand-new-type', 7, 1796112023000, 1796112023000, '{"time":{"created":1796112023000}}');
+INSERT INTO session_message VALUES ('msg_08', 'ses_main', 'user', 8, 1796112024000, 1796112024000, '{"text":"broken');
+INSERT INTO session_part VALUES ('msg_02', 'ses_main', 3, 'text', NULL, 1796112007000, 1796112008000, '{"type":"text","text":"Fixed add()."}');
+INSERT INTO session_part VALUES ('msg_02', 'ses_main', 1, 'tool', 'call_1', 1796112002000, 1796112005000, '{"type":"tool","id":"call_1","name":"bash","state":{"status":"error","input":{"command":"npm test src/math.test.ts"},"error":{"type":"ToolError","message":"exit 1"},"content":[{"type":"text","text":"FAIL src/math.test.ts"}]},"time":{"created":1796112002000,"completed":1796112005000}}');
+INSERT INTO session_part VALUES ('msg_02', 'ses_main', 0, 'reasoning', NULL, 1796112001000, 1796112002000, '{"type":"reasoning","text":"Run tests first.","time":{"created":1796112001000,"completed":1796112002000}}');
+INSERT INTO session_part VALUES ('msg_02', 'ses_main', 2, 'tool', 'call_2', 1796112005000, 1796112006000, '{"type":"tool","id":"call_2","name":"edit","state":{"status":"completed","input":{"path":"/home/dev/proj/src/math.ts","oldString":"a-b","newString":"a+b"},"content":[{"type":"text","text":"Edited."}]},"time":{"created":1796112005000,"completed":1796112006000}}');
+INSERT INTO session_message VALUES ('msg_c1', 'ses_child', 'user', 1, 1796112002000, 1796112002000, '{"text":"SUBAGENT prompt","time":{"created":1796112002000}}');
+INSERT INTO session_message VALUES ('msg_c2', 'ses_child', 'assistant', 2, 1796112002500, 1796112003000, '{"content":[],"time":{"created":1796112002500,"completed":1796112003000}}');
+INSERT INTO session_part VALUES ('msg_c2', 'ses_child', 0, 'text', NULL, 1796112002500, 1796112003000, '{"type":"text","text":"SUBAGENT reply"}');
+"#
+
+/// Inline layout (`v2` branch): no `session_part` table; the assistant message is still
+/// running (no `time.completed`) with a running tool and a streaming tool.
+const INLINE_ROWS: str = r#"
+INSERT INTO session_v2(id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('ses_v2', 'prj_1', 'inline', '/home/dev/other', 'Inline session', '2.0.0', 1796112100000, 1796112101000);
+INSERT INTO session_message VALUES ('msg_10', 'ses_v2', 'user', 1, 1796112100000, 1796112100000, '{"text":"Read the config","time":{"created":1796112100000}}');
+INSERT INTO session_message VALUES ('msg_11', 'ses_v2', 'assistant', 2, 1796112100500, 1796112100500, '{"agent":"build","model":{"id":"m","providerID":"p"},"content":[{"type":"reasoning","text":"Look at it."},{"type":"tool","id":"call_r","name":"read","state":{"status":"running","input":{"filePath":"/home/dev/other/config.toml"},"metadata":{}},"time":{"created":1796112100600}},{"type":"tool","id":"call_s","name":"bash","state":{"status":"streaming","input":"{\"comm"},"time":{"created":1796112100700}}],"time":{"created":1796112100500}}');
+"#
+
+const INLINE_DONE: str = r#"
+UPDATE session_message SET data = '{"agent":"build","model":{"id":"m","providerID":"p"},"content":[{"type":"reasoning","text":"Look at it."},{"type":"tool","id":"call_r","name":"read","state":{"status":"completed","input":{"filePath":"/home/dev/other/config.toml"},"content":[{"type":"text","text":"key = 1"}]},"time":{"created":1796112100600,"completed":1796112100900}},{"type":"text","text":"It sets key to 1."}],"finish":"stop","time":{"created":1796112100500,"completed":1796112101000}}' WHERE id = 'msg_11';
+"#
+
+fn make_db(dir: std.r#test.TempDir, name: str, split: bool, rows: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let path = dir.join(name)?
+    exec_db(dir, path, "${DDL}${if split { PART_DDL } else { "" }}${rows}")?
+    path
+}
+
+/// Runs `sql` through a short-lived writer (closing it checkpoints and removes `-wal`).
+fn exec_db(dir: std.r#test.TempDir, path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let w = bsqlite.Database.open_writer(path, dir.path())?
+    defer bsqlite.Database.close(move w)
+    let _ = w.exec(sql)?
+}
+
+fn read_db_state(path: str, state: str) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    read(threadhop.adapters.Source { path: path.clone(), size, cursor: 0, state: state.clone() })?
+}
+
+fn kinds(b: threadhop.adapters.Batch) -> str {
+    let names: Vec<str> = []
+    for e in b.events { names.push(e.kind.name()) }
+    std.text.join(names, " ")
+}
+
+/// One comparable line per stored event.
+fn sigs(evs: [threadhop.model.Event]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in evs {
+        out.push("t${e.turn}.e${e.n} ${e.kind.name()} ${e.tool} ${e.is_error} ${e.call_id} [${std.text.join(e.paths, ",")}] ${e.text}")
+    }
+    out
+}
+
+test "split layout: order by seq and ordinal, kinds, error flag, subagents and skips" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = make_db(dir, "opencode.db", true, SPLIT_ROWS)?
+        let b = read_db_state(path, "")?
+        assert kinds(b) == "prompt thinking tool_call tool_result tool_call tool_result reply prompt reply"
+        // The unknown message type and the malformed row.
+        assert b.skipped == 2
+        assert !b.more
+        assert b.resets.len() == 0
+        assert b.sessions.len() == 1
+        let m = b.sessions[0]
+        assert m.id == "ses_main"
+        assert m.cwd == "/home/dev/proj"
+        assert m.title == "Fix failing test"
+        assert m.started_at == "2026-12-01T08:00:00.000Z"
+        assert m.updated_at == "2026-12-01T08:00:30.000Z"
+        for e in b.events {
+            assert e.session == "ses_main"
+            assert !e.text.contains("SUBAGENT")
+            assert !e.text.contains("SYNTHETIC")
+            assert !e.text.contains("PLUMBING")
+        }
+        assert b.events[0].text == "Fix the failing test"
+        assert b.events[0].ts == "2026-12-01T08:00:00.000Z"
+        assert b.events[1].text == "Run tests first."
+        let bash = b.events[2]
+        assert bash.tool == "bash"
+        assert bash.call_id == "call_1"
+        assert bash.text == "$ npm test src/math.test.ts\n{\"command\":\"npm test src/math.test.ts\"}"
+        assert bash.paths.len() == 1
+        assert bash.paths[0] == "src/math.test.ts"
+        let failed = b.events[3]
+        assert failed.is_error
+        assert failed.call_id == "call_1"
+        assert failed.text == "exit 1\nFAIL src/math.test.ts"
+        assert failed.ts == "2026-12-01T08:00:05.000Z"
+        let edit = b.events[4]
+        assert edit.tool == "edit"
+        assert threadhop.model.first_line(edit.text) == "Editing math.ts"
+        assert edit.paths[0] == "/home/dev/proj/src/math.ts"
+        assert !b.events[5].is_error
+        assert b.events[5].text == "Edited."
+        assert b.events[6].text == "Fixed add()."
+        assert b.events[7].text == "now commit"
+        // The legacy inline row in the same database.
+        assert b.events[8].text == "Committed."
+    }
+}
+
+test "inline layout without session_part: running tool shows its call, streaming is skipped" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = make_db(dir, "opencode.db", false, INLINE_ROWS)?
+        let b = read_db_state(path, "")?
+        assert kinds(b) == "prompt thinking tool_call"
+        assert b.skipped == 0
+        assert b.events[2].tool == "read"
+        assert b.events[2].call_id == "call_r"
+        assert b.events[2].paths[0] == "/home/dev/other/config.toml"
+        assert threadhop.model.first_line(b.events[2].text) == "Reading config.toml"
+        // Still running: the same database read again with the state re-reads the session but
+        // emits nothing because nothing changed.
+        let again = read(threadhop.adapters.Source { path: path.clone(), size: 0, cursor: b.cursor, state: b.state.clone() })?
+        assert again.events.len() == 0
+        assert again.resets.len() == 0
+        assert again.cursor > b.cursor
+        // Completed in place without touching any time_updated column.
+        exec_db(dir, path, INLINE_DONE)?
+        let done = read(threadhop.adapters.Source { path: path.clone(), size: 0, cursor: again.cursor, state: again.state.clone() })?
+        assert done.resets.len() == 1
+        assert done.resets[0] == "ses_v2"
+        assert kinds(done) == "prompt thinking tool_call tool_result reply"
+        assert done.events[3].text == "key = 1"
+        assert done.events[3].ts == "2026-12-01T08:01:40.900Z"
+        // Completed and unchanged: not read again.
+        let idle = read(threadhop.adapters.Source { path: path.clone(), size: 0, cursor: done.cursor, state: done.state.clone() })?
+        assert idle.events.len() == 0
+        assert idle.sessions.len() == 0
+    }
+}
+
+test "index: running part updated in place to completed shows up after refresh" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = dir.join("data")?
+        std.sys.Fs.make_dir_all(data)?
+        let rows = r#"
+INSERT INTO session_v2(id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('ses_a', 'prj_1', 'a', '/home/dev/proj', 'Run it', '2.0.0', 1796112000000, 1796112001000);
+INSERT INTO session_message VALUES ('msg_1', 'ses_a', 'user', 1, 1796112000000, 1796112000000, '{"text":"run the tests","time":{"created":1796112000000}}');
+INSERT INTO session_message VALUES ('msg_2', 'ses_a', 'assistant', 2, 1796112000500, 1796112000500, '{"content":[],"time":{"created":1796112000500,"completed":1796112001000}}');
+INSERT INTO session_part VALUES ('msg_2', 'ses_a', 0, 'tool', 'call_t', 1796112000600, 1796112000600, '{"type":"tool","id":"call_t","name":"bash","state":{"status":"running","input":{"command":"blood test"},"metadata":{}},"time":{"created":1796112000600}}');
+"#
+        let path = make_db(dir, "data/opencode.db", true, rows)?
+        let ix = threadhop.index.Index.open(dir.join("cache/index.db")?)?
+        defer threadhop.index.Index.close(move ix)
+        let roots = threadhop.index.Roots { opencode: data.clone() }
+        let r1 = ix.refresh(roots)?
+        assert r1.errors.len() == 0
+        assert r1.sources == 1
+        let s1 = sigs(ix.session_events("ses_a")?.view_of())
+        assert s1.len() == 2
+        assert s1[1] == "t1.e2 tool_call bash false call_t [] $ blood test\n{\"command\":\"blood test\"}"
+        // The part row is rewritten in place (dev bumps the part's time_updated).
+        exec_db(dir, path, r#"UPDATE session_part SET time_updated = 1796112002000, data = '{"type":"tool","id":"call_t","name":"bash","state":{"status":"completed","input":{"command":"blood test"},"content":[{"type":"text","text":"42 passed"}]},"time":{"created":1796112000600,"completed":1796112002000}}' WHERE message_id = 'msg_2' AND ordinal = 0;"#)?
+        let r2 = ix.refresh(roots)?
+        assert r2.changed == 1
+        let s2 = sigs(ix.session_events("ses_a")?.view_of())
+        assert s2.len() == 3
+        assert s2[0] == "t1.e1 prompt  false  [] run the tests"
+        assert s2[1] == "t1.e2 tool_call bash false call_t [] $ blood test\n{\"command\":\"blood test\"}"
+        assert s2[2] == "t1.e3 tool_result bash false call_t [] 42 passed"
+        let sess = ix.session("ses_a")?
+        if sess is .Some(x) {
+            assert x.harness == .Opencode
+            assert x.turn_count == 1
+            assert x.cwd == "/home/dev/proj"
+        } else { assert false }
+        // Nothing changed: nothing is read.
+        let r3 = ix.refresh(roots)?
+        assert r3.changed == 0
+        assert r3.events == 0
+        // A deleted session is dropped.
+        exec_db(dir, path, "DELETE FROM session_part; DELETE FROM session_message; DELETE FROM session_v2;")?
+        let r4 = ix.refresh(roots)?
+        assert r4.changed == 1
+        assert ix.session("ses_a")?.is_none()
+        assert ix.count("SELECT count(*) FROM events")? == 0
+    }
+}
+
+test "index: a write that only reaches the -wal file is detected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = dir.join("data")?
+        std.sys.Fs.make_dir_all(data)?
+        let path = make_db(dir, "data/opencode.db", true, SPLIT_ROWS)?
+        let ix = threadhop.index.Index.open(dir.join("cache/index.db")?)?
+        defer threadhop.index.Index.close(move ix)
+        let roots = threadhop.index.Roots { opencode: data.clone() }
+        let r1 = ix.refresh(roots)?
+        assert r1.errors.len() == 0
+        assert r1.events == 9
+        assert ix.count("SELECT count(*) FROM sessions")? == 1
+        let before = std.sys.Fs.stat(path)?
+        // A live writer: its commits stay in `-wal` while it is open.
+        let w = bsqlite.Database.open_writer(path, dir.path())?
+        defer bsqlite.Database.close(move w)
+        let _ = w.exec(r#"
+INSERT INTO session_message VALUES ('msg_09', 'ses_main', 'user', 9, 1796112040000, 1796112040000, '{"text":"and push it","time":{"created":1796112040000}}');
+INSERT INTO session_message VALUES ('msg_10', 'ses_main', 'assistant', 10, 1796112041000, 1796112042000, '{"content":[],"time":{"created":1796112041000,"completed":1796112042000}}');
+INSERT INTO session_part VALUES ('msg_10', 'ses_main', 0, 'text', NULL, 1796112041000, 1796112042000, '{"type":"text","text":"Pushed."}');
+"#)?
+        let after = std.sys.Fs.stat(path)?
+        assert after.len == before.len
+        assert after.modified.ns == before.modified.ns
+        assert std.sys.Fs.stat("${path}-wal")?.len > 0
+        let r2 = ix.refresh(roots)?
+        assert r2.errors.len() == 0
+        assert r2.changed == 1
+        let s = sigs(ix.session_events("ses_main")?.view_of())
+        assert s.len() == 11
+        assert s[0] == "t1.e1 prompt  false  [] Fix the failing test"
+        assert s[3] == "t1.e4 tool_result bash true call_1 [] exit 1\nFAIL src/math.test.ts"
+        assert s[7] == "t2.e1 prompt  false  [] now commit"
+        assert s[9] == "t3.e1 prompt  false  [] and push it"
+        assert s[10] == "t3.e2 reply  false  [] Pushed."
+        assert ix.session("ses_child")?.is_none()
+    }
+}
+
+test "discover lists only opencode*.db files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for n in ["opencode.db", "opencode.db-wal", "opencode.db-shm", "opencode-beta.db", "other.db", "opencode.json"] {
+            std.sys.write_text(dir.join(n)?, "")?
+        }
+        let found = discover(dir.path())
+        assert found.len() == 2
+        assert found[0].ends_with("/opencode-beta.db")
+        assert found[1].ends_with("/opencode.db")
+        assert discover(dir.join("missing")?).len() == 0
+    }
+}
+
+test "a database without the v2 tables fails as unknown schema" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("opencode.db")?
+        exec_db(dir, path, "CREATE TABLE session(id TEXT PRIMARY KEY); CREATE TABLE message(id TEXT PRIMARY KEY);")?
+        let res = try read_db_state(path, "")
+        assert res.is_err()
+    }
+}
+
+test "iso_ms formats epoch milliseconds" {
+    assert iso_ms(1796112000000) == "2026-12-01T08:00:00.000Z"
+    assert iso_ms(1796112000007) == "2026-12-01T08:00:00.007Z"
+    assert iso_ms(0) == ""
+}
