@@ -225,5 +225,5 @@ blood/bench/
 - [x] 3. Codex adapter with fixtures. (Parallel.)
 - [x] 4. OpenCode adapter with fixtures. (Parallel.)
 - [x] 5. Antigravity adapter with fixtures, once its storage research lands. (Parallel.)
-- [ ] 6. Synthetic history: a generator that writes realistic on-disk history for Claude Code, Codex, OpenCode and Antigravity into a temporary home, at sizes from a few sessions to 300,000 events. End-to-end tests and the benchmark run against it, and a one-line command runs the same benchmark on a real Mac.
+- [x] 6. Synthetic history: a generator that writes realistic on-disk history for Claude Code, Codex, OpenCode and Antigravity into a temporary home, at sizes from a few sessions to 300,000 events. End-to-end tests and the benchmark run against it, and a one-line command runs the same benchmark on a real Mac.
 - [x] 7. Cursor research: where it stores chats and whether an adapter is feasible. Deferred past v1; see Sources.
