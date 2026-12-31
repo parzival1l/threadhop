@@ -15,7 +15,7 @@ fn rejects(s: str) -> bool {
 }
 
 test "address forms round-trip" {
-    for s in ["a1b2c3d4", "a1b2c3d4/t12", "a1b2c3d4/t10-14", "a1b2c3d4/t12.e4", "a1b2c3d4/t12.e4@2000", "ses_01J-x/t1.e1@1"] {
+    for s in ["a1b2c3d4", "a1b2c3d4/t12", "a1b2c3d4/t10-14", "a1b2c3d4/t12.e4", "a1b2c3d4/t12.e4@2000", "ses_01J-x/t1.e1@1", "a1b2c3d4/t12.e4-t14", "a1b2c3d4/t3.e2-t3"] {
         assert roundtrip(s) == s
     }
 }
@@ -31,13 +31,14 @@ test "address parse yields the right parts" {
     assert roundtrip("a1b2c3d4/t7-7") == "a1b2c3d4/t7"
     assert roundtrip("a1b2c3d4/t7.e2@0") == "a1b2c3d4/t7.e2"
     assert Address.parse("abc")?.target == Target.Session
+    assert Address.parse("abc/t3.e5-t9")?.target == Target.Span { turn: 3, n: 5, to: 9 }
 }
 
 test "address errors" {
     for s in ["", "   ", "/t1", "a1b2c3d4/", "a1b2c3d4/12", "a1b2c3d4/t", "a1b2c3d4/t0", "a1b2c3d4/t1.e0",
               "a1b2c3d4/t14-10", "a1b2c3d4/t1-", "a1b2c3d4/t1.", "a1b2c3d4/t1.x2", "a1b2c3d4/t1.e2@", "a1b2c3d4/t1@5",
               "a1b2c3d4/t1-3@5", "a1b2c3d4/t1.e2@5x", "a1b2c3d4/t1x", "a1 b2/t1", "a1b2c3d4/t99999999999999999999",
-              "a1b2c3d4/t1/t2", "a1b2c3d4/t+1", "a1b2c3d4/t-1"] {
+              "a1b2c3d4/t1/t2", "a1b2c3d4/t+1", "a1b2c3d4/t-1", "a1b2c3d4/t3.e2-t1", "a1b2c3d4/t3.e2-4", "a1b2c3d4/t3.e2-t", "a1b2c3d4/t3.e2-t4@1"] {
         assert rejects(s)
     }
 }
