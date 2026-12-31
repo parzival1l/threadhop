@@ -222,7 +222,7 @@ blood/bench/
 
 - [x] 1. Foundation: package, model and addresses, index schema with incremental ingest, token splitting, Claude adapter, fixtures and tests. Defines the adapter interface that later steps implement.
 - [x] 2. Tools and server: `find`, `outline`, `read`, rendering with budgets and cut markers, MCP stdio server. End-to-end test that pipes JSON-RPC into the built binary. (Runs alongside steps 3 and 4.)
-- [ ] 3. Codex adapter with fixtures. (Parallel.)
+- [x] 3. Codex adapter with fixtures. (Parallel.)
 - [ ] 4. OpenCode adapter with fixtures. (Parallel.)
 - [ ] 5. Antigravity adapter with fixtures, once its storage research lands. (Parallel.)
 - [ ] 6. Synthetic history: a generator that writes realistic on-disk history for Claude Code, Codex, OpenCode and Antigravity into a temporary home, at sizes from a few sessions to 300,000 events. End-to-end tests and the benchmark run against it, and a one-line command runs the same benchmark on a real Mac.

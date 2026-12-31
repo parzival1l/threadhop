@@ -1,0 +1,359 @@
+namespace threadhop.adapters.codex
+
+const DIR: str = "tests/fixtures/codex/2026/12/01"
+const FIXTURE: str = "tests/fixtures/codex/2026/12/01/rollout-2026-12-01T10-00-00-0199a1b2-0000-7000-8000-000000000001.jsonl"
+const SUBAGENT: str = "tests/fixtures/codex/2026/12/01/rollout-2026-12-01T10-02-00-0199a1b2-0000-7000-8000-000000000002.jsonl"
+const SID: str = "0199a1b2-0000-7000-8000-000000000001"
+const ALL_KINDS: str = "prompt thinking tool_call tool_result reply tool_call tool_result tool_call tool_result tool_call tool_result reply prompt tool_call tool_result reply"
+
+fn read_all(path: str, state: str) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    read(threadhop.adapters.Source { path: path.clone(), size, cursor: 0, state: state.clone() })?
+}
+
+fn kinds(b: threadhop.adapters.Batch) -> str {
+    let names: Vec<str> = []
+    for e in b.events { names.push(e.kind.name()) }
+    std.text.join(names, " ")
+}
+
+fn fixture_lines() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for l in std.sys.Fs.read_text(FIXTURE)?.lines() { out.push("${l}\n") }
+    out
+}
+
+fn join_lines(ls: [str], from: u64, to: u64) -> str {
+    let s: str = ""
+    for i in from..to { s.push(ls[i]) }
+    s
+}
+
+fn append_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+/// One comparable line per stored event.
+fn sigs(evs: [threadhop.model.Event]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in evs {
+        out.push("t${e.turn}.e${e.n} ${e.kind.name()} ${e.tool} ${e.is_error} ${e.call_id} [${std.text.join(e.paths, ",")}] ${e.text}")
+    }
+    out
+}
+
+test "fixture: one event per response item; event_msg copies, context and encrypted reasoning are not indexed" {
+    provide { std.sys.Host } {
+        let b = read_all(FIXTURE, "")?
+        assert kinds(b) == ALL_KINDS
+        // The malformed line and the unknown record type.
+        assert b.skipped == 2
+        assert b.cursor == std.sys.Fs.stat(FIXTURE)?.len
+        assert !b.more
+        let prompts: u64 = 0
+        let replies: u64 = 0
+        for e in b.events {
+            assert e.session == SID
+            assert !e.text.contains("PLUMBING")
+            assert !e.text.contains("RAWREASONING")
+            assert !e.text.contains("ENCRYPTED")
+            if e.kind == .Prompt { prompts += 1 }
+            if e.kind == .Reply { replies += 1 }
+        }
+        // `user_message` / `agent_message` duplicates would double these.
+        assert prompts == 2
+        assert replies == 3
+    }
+}
+
+test "fixture: session meta" {
+    provide { std.sys.Host } {
+        let b = read_all(FIXTURE, "")?
+        assert b.sessions.len() == 1
+        let m = b.sessions[0]
+        assert m.id == SID
+        assert m.cwd == "/home/dev/calc"
+        assert m.started_at == "2026-12-01T10:00:00.000Z"
+        assert m.updated_at == "2026-12-01T10:01:04.000Z"
+    }
+}
+
+test "fixture: prompts, replies and reasoning summaries" {
+    provide { std.sys.Host } {
+        let b = read_all(FIXTURE, "")?
+        assert b.events[0].text == "Fix the failing add test"
+        assert b.events[0].ts == "2026-12-01T10:00:00.030Z"
+        assert b.events[1].text == "**Run tests first.**\n\nThen read math.ts."
+        assert b.events[4].text == "The add function subtracts."
+        assert b.events[11].text == "Fixed add() in src/math.ts; tests pass."
+        // Image labels are dropped; the typed text stays.
+        assert b.events[12].text == "why does the screenshot still show red?"
+        assert b.events[15].text == "The screenshot predates the fix."
+    }
+}
+
+test "fixture: tool calls carry name, abbreviation, input, paths and call id" {
+    provide { std.sys.Host } {
+        let b = read_all(FIXTURE, "")?
+        let exec = b.events[2]
+        assert exec.tool == "exec_command"
+        assert exec.call_id == "call_1"
+        assert threadhop.model.first_line(exec.text) == "$ npm test -- src/math.test.ts"
+        assert exec.text.contains("\n{\"cmd\":\"npm test -- src/math.test.ts\"")
+        assert std.text.join(exec.paths, ",") == "/home/dev/calc,src/math.test.ts"
+        let patch = b.events[5]
+        assert patch.tool == "apply_patch"
+        assert patch.call_id == "call_2"
+        assert threadhop.model.first_line(patch.text) == "Patching math.ts"
+        assert patch.text.contains("+export const add = (a, b) => a + b;")
+        assert std.text.join(patch.paths, ",") == "src/math.ts"
+        let shell = b.events[7]
+        assert shell.tool == "shell"
+        assert threadhop.model.first_line(shell.text) == "$ npm test"
+        assert std.text.join(shell.paths, ",") == "/home/dev/calc"
+        let img = b.events[9]
+        assert img.tool == "view_image"
+        assert threadhop.model.first_line(img.text) == "view_image before.png"
+        assert std.text.join(img.paths, ",") == "/home/dev/calc/docs/before.png"
+        let local = b.events[13]
+        assert local.tool == "local_shell"
+        assert local.call_id == "call_5"
+        assert threadhop.model.first_line(local.text) == "$ ls -la build/out.log"
+        assert std.text.join(local.paths, ",") == "/home/dev/calc,build/out.log"
+    }
+}
+
+test "fixture: tool results link to their call and carry the exit-code error flag" {
+    provide { std.sys.Host } {
+        let b = read_all(FIXTURE, "")?
+        let r1 = b.events[3]
+        assert r1.call_id == "call_1"
+        assert r1.is_error
+        assert r1.text == "FAIL src/math.test.ts\n  expected 3, got -1\n"
+        let r2 = b.events[6]
+        assert r2.call_id == "call_2"
+        assert !r2.is_error
+        assert r2.text == "Success. Updated the following files:\nM src/math.ts\n"
+        let r3 = b.events[8]
+        assert r3.call_id == "call_3"
+        assert !r3.is_error
+        assert r3.text == "Tests: 2 passed\n"
+        assert b.events[10].text == "[image]"
+        assert !b.events[10].is_error
+        let r5 = b.events[14]
+        assert r5.call_id == "call_5"
+        assert r5.is_error
+        assert r5.text == "ls: build/out.log: No such file or directory"
+        // Every result answers the call just before it.
+        for i in 0..b.events.len() {
+            if b.events[i].kind == .ToolResult { assert b.events[i - 1].call_id == b.events[i].call_id }
+        }
+    }
+}
+
+test "exec_output reads both header styles and leaves other text alone" {
+    let a = exec_output("Chunk ID: x\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nok\n")
+    assert !a.is_error
+    assert a.text == "ok\n"
+    let b = exec_output("Exit code: 127\nWall time: 0 seconds\nOutput:\nnot found")
+    assert b.is_error
+    assert b.text == "not found"
+    // Still running: no exit code, not an error.
+    let c = exec_output("Chunk ID: y\nWall time: 10.0 seconds\nProcess running with session ID 7\nOutput:\npartial")
+    assert !c.is_error
+    // "Output:" inside ordinary text is not a header.
+    let d = exec_output("Process exited with code 1 is what I saw\nOutput:\nx")
+    assert !d.is_error
+    assert d.text == "Process exited with code 1 is what I saw\nOutput:\nx"
+}
+
+test "injected context is never a prompt; typed text that mentions it is" {
+    assert is_context_text("<environment_context>\n<cwd>/x</cwd>\n</environment_context>")
+    assert is_context_text("  # AGENTS.md instructions for /x\n\n<INSTRUCTIONS>\nhi\n</INSTRUCTIONS>\n")
+    assert is_context_text("<user_instructions>be brief</user_instructions>")
+    assert is_context_text("<external_slack>msg</external_slack>")
+    assert !is_context_text("what does <environment_context> contain?")
+    assert !is_context_text("<external_a>x</external_b>")
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rollout-2026-12-02T09-00-00-0199a1b2-0000-7000-8000-00000000000a.jsonl")?
+        let l1 = r#"{"timestamp":"t1","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<user_instructions>\nbe brief\n</user_instructions>"}]}}"#
+        let l2 = r#"{"timestamp":"t2","type":"response_item","payload":{"type":"message","role":"user","content":"<environment_context><cwd>/x</cwd></environment_context>"}}"#
+        let l3 = r#"{"timestamp":"t3","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"system rules"}]}}"#
+        let l4 = r#"{"timestamp":"t4","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"what does <environment_context> contain?"}]}}"#
+        std.sys.write_text(path, "${l1}\n${l2}\n${l3}\n${l4}\n")?
+        let b = read_all(path, "")?
+        assert kinds(b) == "prompt"
+        assert b.events[0].text == "what does <environment_context> contain?"
+        // No session_meta: the ID comes from the file name.
+        assert b.events[0].session == "0199a1b2-0000-7000-8000-00000000000a"
+        assert b.skipped == 0
+    }
+}
+
+test "partial last line waits; state keeps the session ID across reads" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rollout-2026-12-02T09-00-00-0199a1b2-0000-7000-8000-00000000000b.jsonl")?
+        let l1 = r#"{"timestamp":"t1","type":"session_meta","payload":{"id":"meta-id","cwd":"/w"}}"#
+        let l2 = r#"{"timestamp":"t2","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#
+        let l3 = r#"{"timestamp":"t3","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}"#
+        // A complete JSON object without its newline still waits.
+        std.sys.write_text(path, "${l1}\n${l2}\n${l3}")?
+        let b = read_all(path, "")?
+        assert kinds(b) == "prompt"
+        assert b.cursor == l1.len() + l2.len() + 2
+        assert b.skipped == 0
+        std.sys.write_text(path, "${l1}\n${l2}\n${l3}\n")?
+        let size = std.sys.Fs.stat(path)?.len
+        let b2 = read(threadhop.adapters.Source { path: path.clone(), size, cursor: b.cursor, state: b.state.clone() })?
+        assert kinds(b2) == "reply"
+        assert b2.events[0].session == "meta-id"
+        assert b2.sessions[0].id == "meta-id"
+        assert b2.cursor == size
+        std.sys.write_text(path, "{\"timestamp\":\"t1\",\"ty")?
+        let b3 = read_all(path, "")?
+        assert b3.events.len() == 0
+        assert b3.cursor == 0
+    }
+}
+
+test "sub-agent rollouts emit nothing, also on later reads" {
+    provide { std.sys.Host } {
+        let b = read_all(SUBAGENT, "")?
+        assert b.events.len() == 0
+        assert b.sessions.len() == 0
+        assert b.skipped == 0
+        let dir = std.r#test.TempDir.with_prefix("th-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rollout-2026-12-02T09-00-00-0199a1b2-0000-7000-8000-00000000000c.jsonl")?
+        std.sys.write_text(path, std.sys.Fs.read_text(SUBAGENT)?)?
+        let first = read_all(path, "")?
+        append_file(path, r#"{"timestamp":"t9","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"SUBAGENT more"}]}}
+"#)?
+        let size = std.sys.Fs.stat(path)?.len
+        let second = read(threadhop.adapters.Source { path: path.clone(), size, cursor: first.cursor, state: first.state.clone() })?
+        assert second.events.len() == 0
+    }
+}
+
+test "a replacement rollout is its own session" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rollout-2026-12-02T09-00-00-0199a1b2-0000-7000-8000-000000000001_0199a1b2-0000-7000-8000-0000000000ff.jsonl")?
+        std.sys.write_text(path, std.sys.Fs.read_text(FIXTURE)?)?
+        let b = read_all(path, "")?
+        assert kinds(b) == ALL_KINDS
+        assert b.sessions[0].id == "0199a1b2-0000-7000-8000-000000000001_0199a1b2-0000-7000-8000-0000000000ff"
+        assert b.events[0].session == b.sessions[0].id
+    }
+}
+
+test "discover finds rollouts, prefers .jsonl over its .zst, and ignores other files" {
+    provide { std.sys.Host } {
+        let found = discover("tests/fixtures/codex")
+        assert found.len() == 2
+        assert found[0] == "${DIR}/rollout-2026-12-01T10-00-00-0199a1b2-0000-7000-8000-000000000001.jsonl"
+        assert discover("tests/fixtures/does-not-exist").len() == 0
+        let dir = std.r#test.TempDir.with_prefix("th-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let day = dir.join("2026/12/02")?
+        std.sys.Fs.make_dir_all(day)?
+        std.sys.write_text(std.path.join(day, "rollout-a.jsonl"), "")?
+        std.sys.write_text(std.path.join(day, "rollout-a.jsonl.zst"), "")?
+        std.sys.write_text(std.path.join(day, "rollout-b.jsonl.zst"), "")?
+        std.sys.write_text(std.path.join(day, "notes.jsonl"), "")?
+        let got = discover(dir.path())
+        assert got.len() == 2
+        assert got[0].ends_with("/2026/12/02/rollout-a.jsonl")
+        assert got[1].ends_with("/2026/12/02/rollout-b.jsonl.zst")
+    }
+}
+
+test "a .jsonl.zst rollout reads like its plain file and replaces the session" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let plain = std.sys.Fs.read(FIXTURE)?
+        let path = dir.join("rollout-2026-12-01T10-00-00-${SID}.jsonl.zst")?
+        std.sys.Fs.write(path, std.compress.zstd.compress(plain.view_of()))?
+        let want = read_all(FIXTURE, "")?
+        let b = read_all(path, "")?
+        assert kinds(b) == ALL_KINDS
+        assert b.skipped == want.skipped
+        assert b.cursor == std.sys.Fs.stat(path)?.len
+        assert std.text.join(b.resets, ",") == SID
+        for i in 0..b.events.len() { assert b.events[i].text == want.events[i].text }
+        // Not a zstd frame: counted once, nothing read, cursor unchanged.
+        let bad = dir.join("rollout-2026-12-01T10-00-00-bad.jsonl.zst")?
+        std.sys.write_text(bad, "not zstd")?
+        let nb = read_all(bad, "")?
+        assert nb.events.len() == 0
+        assert nb.skipped == 1
+        assert nb.cursor == 0
+    }
+}
+
+test "index: incremental ingest at every line split equals one full ingest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lines = fixture_lines()?
+        let full = threadhop.index.Index.open(dir.join("full.db")?)?
+        defer threadhop.index.Index.close(move full)
+        let _ = full.ingest(FIXTURE, .Codex)?
+        let want = sigs(full.session_events(SID)?.view_of())
+        assert want.len() == 16
+        assert want[3] == "t1.e4 tool_result exec_command true call_1 [] FAIL src/math.test.ts\n  expected 3, got -1\n"
+        assert want[12].starts_with("t2.e1 prompt")
+        let path = dir.join("rollout-2026-12-01T10-00-00-${SID}.jsonl")?
+        for k in 1..lines.len() {
+            std.sys.write_text(path, join_lines(lines.view_of(), 0, k))?
+            let ix = threadhop.index.Index.open(dir.join("split-${k}.db")?)?
+            defer threadhop.index.Index.close(move ix)
+            let first = ix.ingest(path, .Codex)?
+            let before = sigs(ix.session_events(SID)?.view_of())
+            append_file(path, join_lines(lines.view_of(), k, lines.len()))?
+            let second = ix.ingest(path, .Codex)?
+            let got = sigs(ix.session_events(SID)?.view_of())
+            assert second.status == .Read
+            assert got == want
+            assert ix.skipped(path)? == 2
+            assert first.skipped + second.skipped == 2
+            for i in 0..before.len() { assert got[i] == before[i] }
+        }
+    }
+}
+
+test "index: refresh swaps a .jsonl for its .zst without duplicating the session" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let day = dir.join("sessions/2026/12/01")?
+        std.sys.Fs.make_dir_all(day)?
+        let plain_path = std.path.join(day, "rollout-2026-12-01T10-00-00-${SID}.jsonl")
+        let plain = std.sys.Fs.read(FIXTURE)?
+        std.sys.Fs.write(plain_path, plain)?
+        let ix = threadhop.index.Index.open(dir.join("cache/index.db")?)?
+        defer threadhop.index.Index.close(move ix)
+        let roots = threadhop.index.Roots { codex: dir.join("sessions")? }
+        let _ = ix.refresh(roots)?
+        let want = sigs(ix.session_events(SID)?.view_of())
+        assert want.len() == 16
+        // Codex compresses a cold rollout: the .zst appears, then the .jsonl goes.
+        std.sys.Fs.write("${plain_path}.zst", std.compress.zstd.compress(plain.view_of()))?
+        let _ = ix.refresh(roots)?
+        assert sigs(ix.session_events(SID)?.view_of()) == want
+        std.sys.Fs.remove(plain_path)?
+        let _ = ix.refresh(roots)?
+        assert sigs(ix.session_events(SID)?.view_of()) == want
+        assert ix.count("SELECT count(*) FROM sessions")? == 1
+        assert ix.count("SELECT count(*) FROM sources")? == 1
+        if ix.session(SID)? is .Some(s) { assert s.source_path.ends_with(".jsonl.zst") } else { assert false }
+    }
+}
