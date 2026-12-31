@@ -1,0 +1,73 @@
+namespace threadhop.model
+
+fn roundtrip(s: str) -> str {
+    match try Address.parse(s) {
+        .Ok(a) => a.format(),
+        .Err(e) => "ERR ${e.message}",
+    }
+}
+
+fn rejects(s: str) -> bool {
+    match try Address.parse(s) {
+        .Ok(_) => false,
+        .Err(e) => e.message.contains("SESSION/tN.eM@OFFSET"),
+    }
+}
+
+test "address forms round-trip" {
+    for s in ["a1b2c3d4", "a1b2c3d4/t12", "a1b2c3d4/t10-14", "a1b2c3d4/t12.e4", "a1b2c3d4/t12.e4@2000", "ses_01J-x/t1.e1@1"] {
+        assert roundtrip(s) == s
+    }
+}
+
+test "address parse yields the right parts" {
+    let a = Address.parse("a1b2c3d4/t10-14")?
+    assert a.session == "a1b2c3d4"
+    assert a.target == Target.Turns { from: 10, to: 14 }
+    let e = Address.parse(" deadbeef/t3.e27@15 ")?
+    assert e.session == "deadbeef"
+    assert e.target == Target.Event { turn: 3, n: 27, at: 15 }
+    // A one-turn range and @0 normalise to the short forms.
+    assert roundtrip("a1b2c3d4/t7-7") == "a1b2c3d4/t7"
+    assert roundtrip("a1b2c3d4/t7.e2@0") == "a1b2c3d4/t7.e2"
+    assert Address.parse("abc")?.target == Target.Session
+}
+
+test "address errors" {
+    for s in ["", "   ", "/t1", "a1b2c3d4/", "a1b2c3d4/12", "a1b2c3d4/t", "a1b2c3d4/t0", "a1b2c3d4/t1.e0",
+              "a1b2c3d4/t14-10", "a1b2c3d4/t1-", "a1b2c3d4/t1.", "a1b2c3d4/t1.x2", "a1b2c3d4/t1.e2@", "a1b2c3d4/t1@5",
+              "a1b2c3d4/t1-3@5", "a1b2c3d4/t1.e2@5x", "a1b2c3d4/t1x", "a1 b2/t1", "a1b2c3d4/t99999999999999999999",
+              "a1b2c3d4/t1/t2", "a1b2c3d4/t+1", "a1b2c3d4/t-1"] {
+        assert rejects(s)
+    }
+}
+
+test "address error names the problem" {
+    match try Address.parse("a1b2c3d4/t14-10") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("before its start"),
+    }
+    match try Address.parse("a1b2c3d4/t2@9") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("needs an event address"),
+    }
+}
+
+test "kind and harness names round-trip" {
+    for k in [Kind.Prompt, .Reply, .Thinking, .ToolCall, .ToolResult] {
+        assert Kind.parse(k.name()) == .Some(k)
+    }
+    assert Kind.parse("tool-call") == .None
+    for h in [Harness.Claude, .Codex, .Opencode, .Antigravity] {
+        assert Harness.parse(h.name()) == .Some(h)
+    }
+}
+
+test "clip cuts on a character boundary" {
+    assert clip("abc", 3) == "abc"
+    assert clip("abcd", 3) == "abc…"
+    // "é" is two bytes: cutting at byte 2 must not split it.
+    assert clip("aéb", 2) == "a…"
+    assert first_line("one\ntwo") == "one"
+    assert first_line("only") == "only"
+}

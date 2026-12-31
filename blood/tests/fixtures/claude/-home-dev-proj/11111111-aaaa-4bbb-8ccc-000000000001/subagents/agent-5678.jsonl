@@ -1,0 +1,2 @@
+{"type":"user","uuid":"x0","message":{"role":"user","content":"zebraquokka subagent prompt"}}
+{"type":"assistant","uuid":"x1","message":{"id":"m","content":[{"type":"text","text":"zebraquokka subagent reply"}]}}

@@ -1,0 +1,201 @@
+namespace threadhop.model
+
+/// The coding-agent harness that wrote a session.
+@derive(Copy, Eq, Show)
+pub enum Harness { Claude, Codex, Opencode, Antigravity }
+
+pub fn Harness.name(h: Harness) -> str {
+    match h {
+        .Claude => "claude",
+        .Codex => "codex",
+        .Opencode => "opencode",
+        .Antigravity => "antigravity",
+    }
+}
+
+pub fn Harness.parse(s: str) -> Option<Harness> {
+    if s == "claude" { return .Some(.Claude) }
+    if s == "codex" { return .Some(.Codex) }
+    if s == "opencode" { return .Some(.Opencode) }
+    if s == "antigravity" { return .Some(.Antigravity) }
+    .None
+}
+
+/// What one event inside a turn holds. `Prompt` always opens a turn and is its event 1.
+@derive(Copy, Eq, Show)
+pub enum Kind { Prompt, Reply, Thinking, ToolCall, ToolResult }
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Prompt => "prompt",
+        .Reply => "reply",
+        .Thinking => "thinking",
+        .ToolCall => "tool_call",
+        .ToolResult => "tool_result",
+    }
+}
+
+pub fn Kind.parse(s: str) -> Option<Kind> {
+    if s == "prompt" { return .Some(.Prompt) }
+    if s == "reply" { return .Some(.Reply) }
+    if s == "thinking" { return .Some(.Thinking) }
+    if s == "tool_call" { return .Some(.ToolCall) }
+    if s == "tool_result" { return .Some(.ToolResult) }
+    .None
+}
+
+/// One stored event. `text` is the original display text:
+/// - `tool_call`: the one-line abbreviation, a newline, then the tool input as JSON.
+/// - `tool_result`: the tool output; `call_id` names the call it answers.
+/// `ts` is ISO-8601 UTC (`2026-01-02T03:04:05.678Z`) or empty.
+pub struct Event {
+    pub session: str
+    pub turn: u64
+    pub n: u64
+    pub kind: Kind
+    pub ts: str
+    pub tool: str
+    pub paths: Vec<str>
+    pub is_error: bool
+    pub call_id: str
+    pub text: str
+}
+
+/// The first line of a tool call's text: its one-line abbreviation.
+pub fn Event.headline(e: Event) -> str {
+    first_line(e.text)
+}
+
+pub struct Turn {
+    pub session: str
+    pub n: u64
+    pub started_at: str
+    /// Built at ingest: prompt line, tool counts and files, command outcomes, last reply line.
+    pub outline_line: str
+}
+
+pub struct Session {
+    pub id: str
+    pub harness: Harness
+    pub source_path: str
+    pub cwd: str
+    pub title: str
+    pub started_at: str
+    pub updated_at: str
+    pub turn_count: u64
+}
+
+/// The text before the first newline (all of it when there is none).
+pub fn first_line(s: str) -> str {
+    match try s.find("\n") {
+        .Ok(i) => s[0..i].clone(),
+        .Err(_) => s.clone(),
+    }
+}
+
+/// Cuts `s` to at most `max` bytes on a character boundary, adding `…` when cut.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    let out = s[0..cut].clone()
+    out.push("…")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Addresses
+//
+//   a1b2c3d4              session (a prefix of its ID)
+//   a1b2c3d4/t12          turn 12
+//   a1b2c3d4/t10-14       turns 10 to 14
+//   a1b2c3d4/t12.e4       event 4 of turn 12
+//   a1b2c3d4/t12.e4@2000  event 4, starting at character 2000
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Session,
+    Turns { from: u64, to: u64 },
+    Event { turn: u64, n: u64, at: u64 },
+}
+
+@derive(Eq, Show)
+pub struct Address {
+    pub session: str
+    pub target: Target
+}
+
+@derive(Eq, Show)
+pub struct AddressError {
+    pub message: str
+}
+
+const ADDRESS_FORMS: str = "expected SESSION, SESSION/tN, SESSION/tA-B, SESSION/tN.eM or SESSION/tN.eM@OFFSET"
+
+fn bad_address(input: str, why: str) -> AddressError {
+    AddressError { message: "bad address \"${input}\": ${why}; ${ADDRESS_FORMS}" }
+}
+
+fn is_session_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+}
+
+/// Reads a decimal number starting at `at`. Returns the value and the index after it.
+fn read_number(s: str, at: u64, input: str, what: str) -> (u64, u64) fails { AddressError } {
+    let end = at
+    while end < s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+    if end == at { fail bad_address(input, "missing ${what} number") }
+    let v = try { std.num.parse_u64(s[at..end].clone())? } catch {
+        _ => { fail bad_address(input, "${what} number is too large") }
+    }
+    (v, end)
+}
+
+pub fn Address.parse(input: str) -> Address fails { AddressError } {
+    let s = input.trim()
+    if s.is_empty() { fail bad_address(input, "empty") }
+    if s.contains("\n") { fail bad_address(input, "contains a newline") }
+    let cut = s.find("/") ?? s.len()
+    let session = s[0..cut].clone()
+    if session.is_empty() { fail bad_address(input, "missing session") }
+    for i in 0..session.len() {
+        if !is_session_byte(session.byte(i)) { fail bad_address(input, "session may hold only letters, digits, '-' and '_'") }
+    }
+    if cut == s.len() { return Address { session, target: .Session } }
+    let rest = s[cut + 1..s.len()].clone()
+    if rest.is_empty() || rest.byte(0) != 't' { fail bad_address(input, "expected 't' after '/'") }
+    let (turn, after_turn) = read_number(rest, 1, input, "turn")?
+    if turn == 0 { fail bad_address(input, "turns count from 1") }
+    if after_turn == rest.len() { return Address { session, target: .Turns { from: turn, to: turn } } }
+    let sep = rest.byte(after_turn)
+    if sep == '-' {
+        let (to, after_to) = read_number(rest, after_turn + 1, input, "range end")?
+        if after_to != rest.len() { fail bad_address(input, "unexpected text after turn range") }
+        if to < turn { fail bad_address(input, "turn range end ${to} is before its start ${turn}") }
+        return Address { session, target: .Turns { from: turn, to } }
+    }
+    if sep == '.' {
+        if after_turn + 1 >= rest.len() || rest.byte(after_turn + 1) != 'e' { fail bad_address(input, "expected 'e' after '.'") }
+        let (n, after_n) = read_number(rest, after_turn + 2, input, "event")?
+        if n == 0 { fail bad_address(input, "events count from 1") }
+        if after_n == rest.len() { return Address { session, target: .Event { turn, n, at: 0 } } }
+        if rest.byte(after_n) != '@' { fail bad_address(input, "unexpected text after event number") }
+        let (at, after_at) = read_number(rest, after_n + 1, input, "offset")?
+        if after_at != rest.len() { fail bad_address(input, "unexpected text after offset") }
+        return Address { session, target: .Event { turn, n, at } }
+    }
+    if sep == '@' { fail bad_address(input, "an @offset needs an event address (tN.eM@OFFSET)") }
+    fail bad_address(input, "unexpected text after turn number")
+}
+
+pub fn Address.format(a: Address) -> str {
+    match a.target {
+        .Session => a.session.clone(),
+        .Turns { from, to } => if from == to { "${a.session}/t${from}" } else { "${a.session}/t${from}-${to}" },
+        .Event { turn, n, at } => if at == 0 { "${a.session}/t${turn}.e${n}" } else { "${a.session}/t${turn}.e${n}@${at}" },
+    }
+}
+
+pub fn turn_address(session: str, turn: u64) -> str { "${session}/t${turn}" }
+
+pub fn event_address(session: str, turn: u64, n: u64) -> str { "${session}/t${turn}.e${n}" }

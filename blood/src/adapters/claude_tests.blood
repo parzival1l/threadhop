@@ -1,0 +1,221 @@
+namespace threadhop.adapters.claude
+
+const FIXTURE: str = "tests/fixtures/claude/-home-dev-proj/11111111-aaaa-4bbb-8ccc-000000000001.jsonl"
+const SID: str = "11111111-aaaa-4bbb-8ccc-000000000001"
+
+fn read_all(path: str, state: str) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    read(threadhop.adapters.Source { path: path.clone(), size, cursor: 0, state: state.clone() })?
+}
+
+fn kinds(b: threadhop.adapters.Batch) -> str {
+    let names: Vec<str> = []
+    for e in b.events {
+        let s = e.kind.name()
+        if e.append { s.push("+") }
+        names.push(s)
+    }
+    std.text.join(names, " ")
+}
+
+test "fixture: kinds, merge markers and skips" {
+    provide { std.sys.Host } {
+        let b = read_all(FIXTURE, "")?
+        assert kinds(b) == "prompt thinking reply tool_call tool_result reply reply+ tool_call tool_result tool_call tool_result tool_call tool_result reply prompt reply prompt reply"
+        // The malformed line and the unknown record type; sidechain, agent, meta, summary,
+        // snapshot, interrupt and the duplicate uuid are not counted.
+        assert b.skipped == 2
+        assert b.cursor == std.sys.Fs.stat(FIXTURE)?.len
+        assert !b.more
+        for e in b.events {
+            assert e.session == SID
+            assert !e.text.contains("PLUMBING")
+            assert !e.text.contains("SIDECHAIN")
+            assert !e.text.contains("AGENT")
+            assert !e.text.contains("interrupted")
+            assert !e.text.contains("Caveat")
+        }
+    }
+}
+
+test "fixture: session meta" {
+    provide { std.sys.Host } {
+        let b = read_all(FIXTURE, "")?
+        assert b.sessions.len() == 1
+        let m = b.sessions[0]
+        assert m.id == SID
+        assert m.cwd == "/home/dev/proj"
+        assert m.title == "Speed up the transcript parser"
+        assert m.started_at == "2026-03-01T10:00:00.000Z"
+        assert m.updated_at == "2026-03-01T10:03:01.000Z"
+    }
+}
+
+test "fixture: prompts are cleaned" {
+    provide { std.sys.Host } {
+        let b = read_all(FIXTURE, "")?
+        assert b.events[0].text == "Why is parseByteRange slow?"
+        assert b.events[0].ts == "2026-03-01T10:00:00.000Z"
+        assert b.events[14].text == "now port it to Blood"
+        assert b.events[16].text == "/review src"
+    }
+}
+
+test "fixture: tool calls carry name, abbreviation, input, paths and id" {
+    provide { std.sys.Host } {
+        let b = read_all(FIXTURE, "")?
+        let read_call = b.events[3]
+        assert read_call.tool == "Read"
+        assert read_call.call_id == "toolu_01"
+        assert read_call.paths.len() == 1
+        assert read_call.paths[0] == "/home/dev/proj/src/indexer.py"
+        assert read_call.text.starts_with("Reading indexer.py\n{")
+        assert read_call.text.contains("\"file_path\":\"/home/dev/proj/src/indexer.py\"")
+        let bash = b.events[7]
+        assert bash.tool == "Bash"
+        assert threadhop.model.first_line(bash.text) == "$ pytest tests/test_indexer.py -q 2>/dev/null"
+        assert bash.paths.len() == 1
+        assert bash.paths[0] == "tests/test_indexer.py"
+        let edit = b.events[9]
+        assert edit.tool == "Edit"
+        assert threadhop.model.first_line(edit.text) == "Editing indexer.py"
+        assert edit.paths[0] == "/home/dev/proj/src/indexer.py"
+    }
+}
+
+test "fixture: tool results carry output, error flag and call id" {
+    provide { std.sys.Host } {
+        let b = read_all(FIXTURE, "")?
+        let r1 = b.events[4]
+        assert r1.call_id == "toolu_01"
+        assert !r1.is_error
+        assert r1.tool == ""
+        assert r1.text == "def parse_byte_range(raw):\n    return raw.split()"
+        let r2 = b.events[8]
+        assert r2.call_id == "toolu_02"
+        assert r2.is_error
+        assert r2.text == "FAILED test_offsets - 1 failed"
+        let r4 = b.events[12]
+        assert r4.call_id == "toolu_04"
+        assert !r4.is_error
+    }
+}
+
+test "fixture: thinking and reply of one message stay apart; chunks of one reply merge" {
+    provide { std.sys.Host } {
+        let b = read_all(FIXTURE, "")?
+        assert b.events[1].text == "The user asks about speed."
+        assert !b.events[2].append
+        assert b.events[2].text == "Let me look."
+        assert !b.events[5].append
+        assert b.events[6].append
+        assert b.events[6].text == "re-reads the whole file."
+        // A new message ID after tool results never continues the earlier reply.
+        assert !b.events[13].append
+    }
+}
+
+test "state carries the open assistant message into the next read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("abcdef12.jsonl")?
+        let l1 = r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}"#
+        let l2 = r#"{"type":"assistant","uuid":"a1","message":{"id":"m1","content":[{"type":"text","text":"part one"}]}}"#
+        let l3 = r#"{"type":"assistant","uuid":"a2","message":{"id":"m1","content":[{"type":"text","text":"part two"}]}}"#
+        let l4 = r#"{"type":"assistant","uuid":"a3","message":{"id":"m2","content":[{"type":"text","text":"other"}]}}"#
+        std.sys.write_text(path, "${l1}\n${l2}\n")?
+        let first = read_all(path, "")?
+        assert kinds(first) == "prompt reply"
+        std.sys.write_text(path, "${l1}\n${l2}\n${l3}\n${l4}\n")?
+        let size = std.sys.Fs.stat(path)?.len
+        let second = read(threadhop.adapters.Source { path: path.clone(), size, cursor: first.cursor, state: first.state.clone() })?
+        assert kinds(second) == "reply+ reply"
+        // Without the state the same bytes cannot know they continue a message.
+        let fresh = read(threadhop.adapters.Source { path: path.clone(), size, cursor: first.cursor, state: "" })?
+        assert kinds(fresh) == "reply reply"
+        // Re-reading from 0 replays the file: only a repeat of the line just handled is dropped.
+        let again = read(threadhop.adapters.Source { path: path.clone(), size, cursor: 0, state: second.state.clone() })?
+        assert kinds(again) == "prompt reply reply+ reply"
+    }
+}
+
+test "partial last line is left for later" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("abcdef12.jsonl")?
+        let l1 = r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}"#
+        let l2 = r#"{"type":"assistant","uuid":"a1","message":{"id":"m1","content":[{"type":"text","text":"done"}]}}"#
+        // A complete JSON object without its newline still waits.
+        std.sys.write_text(path, "${l1}\n${l2}")?
+        let b = read_all(path, "")?
+        assert kinds(b) == "prompt"
+        assert b.cursor == l1.len() + 1
+        assert b.skipped == 0
+        std.sys.write_text(path, "${l1}\n${l2}\n")?
+        let size = std.sys.Fs.stat(path)?.len
+        let b2 = read(threadhop.adapters.Source { path: path.clone(), size, cursor: b.cursor, state: b.state.clone() })?
+        assert kinds(b2) == "reply"
+        assert b2.cursor == size
+        // Nothing but a partial line: nothing read, cursor unchanged.
+        std.sys.write_text(path, "{\"type\":\"us")?
+        let b3 = read_all(path, "")?
+        assert b3.events.len() == 0
+        assert b3.cursor == 0
+    }
+}
+
+test "tool_result user lines are never prompts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("abcdef12.jsonl")?
+        // A result block without toolUseResult, a toolUseResult with plain string content,
+        // and a real prompt in array form.
+        let l1 = r#"{"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9","content":[{"type":"text","text":"out"},{"type":"image","source":{}}]}]}}"#
+        let l2 = r#"{"type":"user","uuid":"u2","toolUseResult":{"stdout":"x"},"message":{"role":"user","content":"legacy output"}}"#
+        let l3 = r#"{"type":"user","uuid":"u3","message":{"role":"user","content":[{"type":"text","text":"real question"}]}}"#
+        let l4 = r#"{"type":"user","uuid":"u4","message":{"role":"user","content":[{"type":"image","source":{}}]}}"#
+        std.sys.write_text(path, "${l1}\n${l2}\n${l3}\n${l4}\n")?
+        let b = read_all(path, "")?
+        assert kinds(b) == "tool_result tool_result prompt prompt"
+        assert b.events[0].text == "out\n[image]"
+        assert b.events[0].call_id == "t9"
+        assert b.events[1].text == "legacy output"
+        assert b.events[2].text == "real question"
+        assert b.events[3].text == "[attachment]"
+    }
+}
+
+test "strip_tag removes every closed block" {
+    assert strip_tag("a<x>1</x>b<x>2\n3</x>c", "x") == "abc"
+    assert strip_tag("keep <x>open", "x") == "keep <x>open"
+    assert strip_tag("<x>1</x><x>2</x>", "x") == ""
+    assert strip_tag("no tags", "x") == "no tags"
+}
+
+test "clean_user_text drops harness chrome" {
+    assert clean_user_text("<system-reminder>r</system-reminder> hello ") == "hello"
+    assert clean_user_text("<bash-input>ls</bash-input>") == ""
+    assert clean_user_text("<local-command-stdout>out</local-command-stdout>") == ""
+    assert clean_user_text("Base directory for this skill: /x/y\n\n# Skill body") == ""
+    assert clean_user_text("<command-name>/clear</command-name><command-message>clear</command-message><command-args></command-args>") == "/clear"
+    assert clean_user_text("<command-name>/fix</command-name><command-args>bug 12</command-args>\nplease hurry") == "/fix bug 12\nplease hurry"
+}
+
+test "command_paths finds paths and leaves flags, numbers, URLs and variables" {
+    let ps = command_paths(r#"cd /tmp/work && grep -n parseByteRange lib/x.py README.md > out.txt 2>&1; echo 1.5 v2 --flag=val.json https://x.io/a.js $HOME/x.ts "quoted/path.rs" lib/x.py"#)
+    assert std.text.join(ps, ",") == "/tmp/work,lib/x.py,README.md,out.txt,quoted/path.rs"
+    assert command_paths("ls").len() == 0
+    assert command_paths("cat a.b.c/d").len() == 1
+}
+
+test "discover skips subagent files and non-JSONL files" {
+    provide { std.sys.Host } {
+        let found = discover("tests/fixtures/claude")
+        assert found.len() == 1
+        assert found[0].ends_with("/-home-dev-proj/11111111-aaaa-4bbb-8ccc-000000000001.jsonl")
+        assert discover("tests/fixtures/does-not-exist").len() == 0
+    }
+}

@@ -1,0 +1,749 @@
+namespace threadhop.index
+
+// The rebuildable cache: schema, incremental ingest, freshness and basic queries.
+//
+// Ingest per source: stat (size, mtime, inode). Unchanged: nothing to do. Shrunk or new
+// inode: drop the source's sessions and read again from cursor 0. Otherwise the adapter
+// reads from the stored cursor (JSONL: the byte after the last complete line, so a partial
+// last line waits for the next call). Each batch commits in one transaction together with
+// the source's new cursor, so a crash never leaves events without their position.
+
+/// Bump when the schema or `threadhop.tokens` changes: an old cache is deleted and rebuilt.
+pub const SCHEMA_VERSION: i64 = 1
+
+const SCHEMA: str = r#"
+CREATE TABLE IF NOT EXISTS sources(
+    path TEXT PRIMARY KEY,
+    harness TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    offset INTEGER NOT NULL,
+    inode INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT '',
+    skipped INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sessions(
+    id TEXT PRIMARY KEY,
+    harness TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    cwd TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    turn_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS sessions_source ON sessions(source_path);
+CREATE TABLE IF NOT EXISTS turns(
+    session_id TEXT NOT NULL,
+    n INTEGER NOT NULL,
+    started_at TEXT NOT NULL DEFAULT '',
+    outline_line TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(session_id, n)
+);
+CREATE TABLE IF NOT EXISTS events(
+    rowid INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    turn INTEGER NOT NULL,
+    n INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('prompt', 'reply', 'thinking', 'tool_call', 'tool_result')),
+    ts TEXT NOT NULL DEFAULT '',
+    tool TEXT NOT NULL DEFAULT '',
+    paths TEXT NOT NULL DEFAULT '',
+    is_error INTEGER NOT NULL DEFAULT 0 CHECK(is_error IN (0, 1)),
+    call_id TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS events_addr ON events(session_id, turn, n);
+CREATE INDEX IF NOT EXISTS events_call ON events(session_id, call_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text, content='events', content_rowid='rowid', tokenize='unicode61');
+"#
+
+/// The open cache. Close it with `Index.close`.
+pub linear struct Index {
+    db: bsqlite.Database
+}
+
+/// `~/.cache/threadhop/index.db`.
+pub fn default_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    "${home}/.cache/threadhop/index.db"
+}
+
+/// Where each harness keeps its history. An empty root is not scanned.
+pub struct Roots {
+    pub claude: str = ""
+    pub codex: str = ""
+    pub opencode: str = ""
+    /// Storage still being researched (spec step 5); empty until its adapter lands.
+    pub antigravity: str = ""
+}
+
+pub fn Roots.default() -> Roots needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    Roots {
+        claude: "${home}/.claude/projects",
+        codex: "${home}/.codex/sessions",
+        opencode: "${home}/.local/share/opencode",
+    }
+}
+
+/// Opens (creating when missing) the cache at `path`. A cache that cannot be opened or was
+/// built by another schema version is deleted and rebuilt.
+pub fn Index.open(path: str) -> Index needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let dir = std.path.parent(path) ?? "."
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    let first = try open_current(path, dir)
+    match move first {
+        .Ok(.Some(db)) => return Index { db },
+        .Ok(.None) => (),
+        .Err(_) => (),
+    }
+    remove_db_files(path)
+    match open_current(path, dir)? {
+        .Some(db) => Index { db },
+        .None => fail bsqlite.Error.Mismatch,
+    }
+}
+
+pub fn Index.close(move ix: Index) needs { std.sys.Fs } {
+    let Index { db } = move ix
+    bsqlite.Database.close(move db)
+}
+
+fn remove_db_files(path: str) needs { std.sys.Fs } {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = try std.sys.Fs.remove("${path}${suffix}")
+    }
+}
+
+/// The database at `path` with the current schema, or `.None` when it holds another version.
+fn open_current(path: str, dir: str) -> Option<bsqlite.Database> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_writer(path, dir)?
+    match try prepare_schema(mut db) {
+        .Ok(true) => .Some(db),
+        .Ok(false) => { bsqlite.Database.close(move db); .None }
+        .Err(e) => { bsqlite.Database.close(move db); fail e }
+    }
+}
+
+fn prepare_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA user_version")?
+    let version = cell_i64(rs, 0, 0)
+    if version == SCHEMA_VERSION { return true }
+    if version != 0 { return false }
+    let tables = db.query("SELECT count(*) FROM sqlite_master WHERE name IN ('sources', 'events')")?
+    if cell_i64(tables, 0, 0) != 0 { return false }
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec("PRAGMA user_version = ${SCHEMA_VERSION};")?
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Row helpers
+// ---------------------------------------------------------------------------
+
+fn cell_i64(rs: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    if rs.cell(r, c) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+fn cell_str(rs: bsqlite.RowSet, r: u64, c: u64) -> str {
+    if rs.cell(r, c) is .Some(v) {
+        match v {
+            .Text(b) => std.text.from_utf8_lossy(b.view_of()),
+            .Int(i) => "${i}",
+            _ => "",
+        }
+    } else { "" }
+}
+
+fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+fn int(n: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n.to_i64()) }
+
+fn split_paths(s: str) -> Vec<str> {
+    if s.is_empty() { return [] }
+    s.split("\n")
+}
+
+fn event_row(rs: bsqlite.RowSet, r: u64) -> threadhop.model.Event {
+    threadhop.model.Event {
+        session: cell_str(rs, r, 0),
+        turn: cell_i64(rs, r, 1).to_u64(),
+        n: cell_i64(rs, r, 2).to_u64(),
+        kind: threadhop.model.Kind.parse(cell_str(rs, r, 3)) ?? .Reply,
+        ts: cell_str(rs, r, 4),
+        tool: cell_str(rs, r, 5),
+        paths: split_paths(cell_str(rs, r, 6)),
+        is_error: cell_i64(rs, r, 7) != 0,
+        call_id: cell_str(rs, r, 8),
+        text: cell_str(rs, r, 9),
+    }
+}
+
+const EVENT_COLUMNS: str = "session_id, turn, n, kind, ts, tool, paths, is_error, call_id, text"
+
+// ---------------------------------------------------------------------------
+// Ingest
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// Size, mtime and inode match the stored values.
+    Unchanged,
+    /// Read from the stored cursor.
+    Read,
+    /// Shrunk or replaced: dropped and read from the start.
+    Reindexed,
+    /// The file is gone; its sessions were dropped.
+    Missing,
+}
+
+@derive(Copy)
+pub struct IngestReport {
+    pub status: Status
+    /// Events inserted (chunks appended to an existing event are not counted).
+    pub events: u64
+    /// Records skipped by the adapter plus events dropped before a first prompt.
+    pub skipped: u64
+}
+
+/// The stored ingest position of a source.
+struct SourceRow {
+    harness: str
+    size: u64
+    mtime: i64
+    offset: u64
+    inode: u64
+    state: str
+    skipped: u64
+}
+
+fn load_source(mut db: bsqlite.Database, path: str) -> Option<SourceRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT harness, size, mtime, offset, inode, state, skipped FROM sources WHERE path = ?", [text(path)])?
+    if rs.len() == 0 { return .None }
+    .Some(SourceRow {
+        harness: cell_str(rs, 0, 0),
+        size: cell_i64(rs, 0, 1).to_u64(),
+        mtime: cell_i64(rs, 0, 2),
+        offset: cell_i64(rs, 0, 3).to_u64(),
+        inode: cell_i64(rs, 0, 4).to_u64(),
+        state: cell_str(rs, 0, 5),
+        skipped: cell_i64(rs, 0, 6).to_u64(),
+    })
+}
+
+/// The adapter for `harness`. Later steps add their arm here.
+fn read_source(harness: threadhop.model.Harness, src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    match harness {
+        .Claude => threadhop.adapters.claude.read(src)?,
+        .Codex | .Opencode | .Antigravity => threadhop.adapters.Batch { cursor: src.cursor, state: src.state.clone() },
+    }
+}
+
+/// Every source path of `harness` under `root`. Later steps add their arm here.
+pub fn discover(harness: threadhop.model.Harness, root: str) -> Vec<str> needs { std.sys.Fs } {
+    if root.is_empty() { return [] }
+    match harness {
+        .Claude => threadhop.adapters.claude.discover(root),
+        .Codex | .Opencode | .Antigravity => [],
+    }
+}
+
+/// Brings one source up to date.
+pub fn Index.ingest(mut ix: Index, path: str, harness: threadhop.model.Harness) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let row = load_source(mut ix.db, path)?
+    ingest_row(mut ix.db, path, harness, move row)?
+}
+
+fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harness, move row: Option<SourceRow>) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(s) => s,
+        .Err(_) => {
+            if row.is_some() { db.transaction { mut db => forget_source(mut db, path)? }? }
+            return IngestReport { status: .Missing, events: 0, skipped: 0 }
+        }
+    }
+    let size = st.len
+    let mtime = st.modified.ns
+    let inode = st.inode
+    let cursor: u64 = 0
+    let state: str = ""
+    let prev_skipped: u64 = 0
+    let status: Status = .Read
+    match move row {
+        .Some(r) => {
+            if r.size == size && r.mtime == mtime && r.inode == inode && r.harness == harness.name() {
+                return IngestReport { status: .Unchanged, events: 0, skipped: 0 }
+            }
+            if size < r.size || inode != r.inode || r.harness != harness.name() {
+                db.transaction { mut db => drop_source_sessions(mut db, path)? }?
+                status = .Reindexed
+            } else {
+                cursor = r.offset
+                state = r.state
+                prev_skipped = r.skipped
+            }
+        }
+        .None => (),
+    }
+    let total = IngestReport { status, events: 0, skipped: 0 }
+    loop {
+        let batch = read_source(harness, threadhop.adapters.Source { path: path.clone(), size, cursor, state: state.clone() })?
+        let more = batch.more && batch.cursor > cursor
+        cursor = batch.cursor
+        state = batch.state.clone()
+        let pos = SourcePos { path: path.clone(), harness, size, mtime, inode, offset: cursor, state: state.clone(), skipped: prev_skipped }
+        let applied = db.transaction { mut db => apply_batch(mut db, pos, batch)? }?
+        total.events += applied.events
+        total.skipped += applied.skipped
+        prev_skipped += applied.skipped
+        if !more { break }
+    }
+    total
+}
+
+struct SourcePos {
+    path: str
+    harness: threadhop.model.Harness
+    size: u64
+    mtime: i64
+    inode: u64
+    offset: u64
+    state: str
+    /// Skipped count before this batch.
+    skipped: u64
+}
+
+/// Where a session's event stream ends: its last turn, event number and event.
+@derive(Copy)
+struct Tail {
+    turn: u64
+    n: u64
+    rowid: i64
+    kind: Option<threadhop.model.Kind>
+}
+
+fn load_tail(mut db: bsqlite.Database, session: str) -> Tail needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT turn, n, rowid, kind FROM events WHERE session_id = ? ORDER BY turn DESC, n DESC LIMIT 1", [text(session)])?
+    if rs.len() == 0 { return Tail { turn: 0, n: 0, rowid: 0, kind: .None } }
+    Tail {
+        turn: cell_i64(rs, 0, 0).to_u64(),
+        n: cell_i64(rs, 0, 1).to_u64(),
+        rowid: cell_i64(rs, 0, 2),
+        kind: threadhop.model.Kind.parse(cell_str(rs, 0, 3)),
+    }
+}
+
+fn apply_batch(mut db: bsqlite.Database, pos: SourcePos, batch: threadhop.adapters.Batch) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    for id in batch.resets { drop_session(mut db, id)? }
+    for m in batch.sessions { upsert_session(mut db, m, pos)? }
+    let ins = db.prepare("INSERT INTO events(session_id, turn, n, kind, ts, tool, paths, is_error, call_id, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+    let fts = match try db.prepare("INSERT INTO events_fts(rowid, text) VALUES (?, ?)") {
+        .Ok(f) => f,
+        .Err(e) => { let _ = finish_statement(move ins, mut db); fail e }
+    }
+    let res = try insert_events(mut db, mut ins, mut fts, pos, batch)
+    let e1 = finish_statement(move ins, mut db)
+    let e2 = finish_statement(move fts, mut db)
+    let report = match res { .Ok(r) => r, .Err(e) => fail e }
+    if e1 is .Some(e) { fail e }
+    if e2 is .Some(e) { fail e }
+    report
+}
+
+/// Finishes a prepared statement, returning its error if it had one.
+fn finish_statement(move st: bsqlite.Statement, mut db: bsqlite.Database) -> Option<bsqlite.Error> needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => .None,
+        .Failed(e) => .Some(e),
+        .WrongOwner(other) => {
+            let _: () = loop (cur: bsqlite.Statement = move other) {
+                match move bsqlite.Statement.release_closed(move cur) {
+                    .None => break,
+                    .Some(still) => continue(move still),
+                }
+            }
+            .Some(bsqlite.Error.Usage)
+        }
+    }
+}
+
+/// Binds `vals` to `st` (from parameter 1), runs it and resets it for the next use.
+fn run_statement(mut st: bsqlite.Statement, mut db: bsqlite.Database, vals: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..vals.len() { st.bind((i + 1).to_u32(), vals[i].clone())? }
+    while st.step(mut db)? == .Row {}
+    st.reset(mut db)?
+}
+
+fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut fts: bsqlite.Statement, pos: SourcePos, batch: threadhop.adapters.Batch) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tails: Map<str, Tail> = Map.new()
+    let calls: Map<str, str> = Map.new()
+    let touched: Vec<(str, u64)> = []
+    let events: u64 = 0
+    let dropped: u64 = 0
+    for ev in batch.events {
+        if !tails.contains(ev.session) {
+            let meta = threadhop.adapters.SessionMeta { id: ev.session.clone() }
+            upsert_session(mut db, meta, pos)?
+            tails.insert(ev.session.clone(), load_tail(mut db, ev.session)?)
+        }
+        let tail = tails.get(ev.session) ?? Tail { turn: 0, n: 0, rowid: 0, kind: .None }
+        if ev.append && tail.rowid > 0 && tail.kind is .Some(k) && k == ev.kind {
+            append_text(mut db, tail.rowid, ev.text)?
+            touch(mut touched, ev.session, tail.turn)
+            continue
+        }
+        let turn = if ev.kind == .Prompt { tail.turn + 1 } else { tail.turn }
+        let n = if ev.kind == .Prompt { 1 } else { tail.n + 1 }
+        if turn == 0 {
+            dropped += 1
+            continue
+        }
+        let tool = ev.tool.clone()
+        if ev.kind == .ToolCall && !ev.call_id.is_empty() { calls.insert("${ev.session}\t${ev.call_id}", ev.tool.clone()) }
+        if ev.kind == .ToolResult && tool.is_empty() && !ev.call_id.is_empty() {
+            tool = match calls.get_view("${ev.session}\t${ev.call_id}") {
+                .Some(t) => t.to_owned(),
+                .None => call_tool(mut db, ev.session, ev.call_id)?,
+            }
+        }
+        run_statement(mut ins, mut db, [text(ev.session), int(turn), int(n), text(ev.kind.name()), text(ev.ts), text(tool),
+            text(std.text.join(ev.paths, "\n")), int(if ev.is_error { 1 } else { 0 }), text(ev.call_id), text(ev.text)])?
+        let rowid = db.last_insert_rowid()
+        run_statement(mut fts, mut db, [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(ev.text))])?
+        tails.insert(ev.session.clone(), Tail { turn, n, rowid, kind: .Some(ev.kind) })
+        touch(mut touched, ev.session, turn)
+        events += 1
+    }
+    let sessions: Vec<str> = []
+    for t in touched {
+        rebuild_turn(mut db, t.0, t.1)?
+        if !sessions.contains(t.0) { sessions.push(t.0.clone()) }
+    }
+    for s in sessions {
+        let _ = db.exec_params("UPDATE sessions SET turn_count = (SELECT coalesce(max(n), 0) FROM turns WHERE session_id = ?) WHERE id = ?", [text(s), text(s)])?
+    }
+    let skipped = batch.skipped + dropped
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO sources(path, harness, size, mtime, offset, inode, state, skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [text(pos.path), text(pos.harness.name()), int(pos.size), bsqlite.OwnedVal.Int(pos.mtime), int(pos.offset), int(pos.inode), text(pos.state), int(pos.skipped + skipped)],
+    )?
+    IngestReport { status: .Read, events, skipped }
+}
+
+fn touch(mut touched: Vec<(str, u64)>, session: str, turn: u64) {
+    for t in touched { if t.1 == turn && t.0 == session { return } }
+    touched.push((session.clone(), turn))
+}
+
+fn call_tool(mut db: bsqlite.Database, session: str, call_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT tool FROM events WHERE session_id = ? AND call_id = ? AND kind = 'tool_call' ORDER BY rowid DESC LIMIT 1", [text(session), text(call_id)])?
+    if rs.len() == 0 { "" } else { cell_str(rs, 0, 0) }
+}
+
+fn append_text(mut db: bsqlite.Database, rowid: i64, more: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT text FROM events WHERE rowid = ?", [bsqlite.OwnedVal.Int(rowid)])?
+    let old = cell_str(rs, 0, 0)
+    let new = old.clone()
+    new.push("\n\n")
+    new.push(more)
+    let _ = db.exec_params("INSERT INTO events_fts(events_fts, rowid, text) VALUES ('delete', ?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(old))])?
+    let _ = db.exec_params("UPDATE events SET text = ? WHERE rowid = ?", [text(new), bsqlite.OwnedVal.Int(rowid)])?
+    let _ = db.exec_params("INSERT INTO events_fts(rowid, text) VALUES (?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(new))])?
+}
+
+fn upsert_session(mut db: bsqlite.Database, m: threadhop.adapters.SessionMeta, pos: SourcePos) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT cwd, title, started_at, updated_at FROM sessions WHERE id = ?", [text(m.id)])?
+    if rs.len() == 0 {
+        let _ = db.exec_params(
+            "INSERT INTO sessions(id, harness, source_path, cwd, title, started_at, updated_at, turn_count) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            [text(m.id), text(pos.harness.name()), text(pos.path), text(m.cwd), text(m.title), text(m.started_at), text(m.updated_at)],
+        )?
+        return
+    }
+    let cwd = cell_str(rs, 0, 0)
+    let title = cell_str(rs, 0, 1)
+    let started = cell_str(rs, 0, 2)
+    let updated = cell_str(rs, 0, 3)
+    // The first working directory wins; the newest title wins.
+    if cwd.is_empty() { cwd = m.cwd.clone() }
+    if !m.title.is_empty() { title = m.title.clone() }
+    if started.is_empty() || (!m.started_at.is_empty() && m.started_at < started) { started = m.started_at.clone() }
+    if m.updated_at > updated { updated = m.updated_at.clone() }
+    let _ = db.exec_params(
+        "UPDATE sessions SET source_path = ?, cwd = ?, title = ?, started_at = ?, updated_at = ? WHERE id = ?",
+        [text(pos.path), text(cwd), text(title), text(started), text(updated), text(m.id)],
+    )?
+}
+
+/// Drops a session's events (and their FTS rows), turns and session row.
+fn drop_session(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT rowid, text FROM events WHERE session_id = ?", [text(id)])?
+    for r in 0..rs.len() {
+        let _ = db.exec_params("INSERT INTO events_fts(events_fts, rowid, text) VALUES ('delete', ?, ?)", [bsqlite.OwnedVal.Int(cell_i64(rs, r, 0)), text(threadhop.tokens.index_text(cell_str(rs, r, 1)))])?
+    }
+    let _ = db.exec_params("DELETE FROM events WHERE session_id = ?", [text(id)])?
+    let _ = db.exec_params("DELETE FROM turns WHERE session_id = ?", [text(id)])?
+    let _ = db.exec_params("DELETE FROM sessions WHERE id = ?", [text(id)])?
+}
+
+fn drop_source_sessions(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT id FROM sessions WHERE source_path = ?", [text(path)])?
+    for r in 0..rs.len() { drop_session(mut db, cell_str(rs, r, 0))? }
+    let _ = db.exec_params("DELETE FROM sources WHERE path = ?", [text(path)])?
+}
+
+fn forget_source(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    drop_source_sessions(mut db, path)?
+}
+
+// ---------------------------------------------------------------------------
+// Freshness over all sources
+// ---------------------------------------------------------------------------
+
+pub struct RefreshReport {
+    pub sources: u64
+    pub changed: u64
+    pub events: u64
+    pub skipped: u64
+    /// One line per source that could not be read ("path: error").
+    pub errors: Vec<str>
+}
+
+/// Discovers every source under `roots`, ingests what changed and drops sources that vanished.
+pub fn Index.refresh(mut ix: Index, roots: Roots) -> RefreshReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let report = RefreshReport { sources: 0, changed: 0, events: 0, skipped: 0, errors: [] }
+    let known = load_sources(mut ix.db)?
+    let seen: Set<str> = Set.new()
+    for pair in [(threadhop.model.Harness.Claude, roots.claude.clone()), (.Codex, roots.codex.clone()), (.Opencode, roots.opencode.clone()), (.Antigravity, roots.antigravity.clone())] {
+        let harness = pair.0
+        if pair.1.is_empty() { continue }
+        for path in discover(harness, pair.1) {
+            seen.insert(path.clone())
+            report.sources += 1
+            let row: Option<SourceRow> = match known.get_view(path) { .Some(r) => Option.Some(r.to_owned()), .None => .None }
+            let res: Option<IngestReport> = try { .Some(ingest_row(mut ix.db, path, harness, move row)?) } catch {
+                std.sys.IoError { kind, .. } => { report.errors.push("${path}: cannot read (${kind})"); .None }
+                e => { report.errors.push("${path}: index error ${e}"); .None }
+            }
+            if res is .Some(r) {
+                if r.status != .Unchanged { report.changed += 1 }
+                report.events += r.events
+                report.skipped += r.skipped
+            }
+        }
+        // Sources of a scanned harness that are no longer there.
+        let gone: Vec<str> = []
+        for p in known.keys_view() {
+            if seen.contains(p) { continue }
+            if known.get_view(p) is .Some(r) { if r.harness == harness.name() { gone.push(p.clone()) } }
+        }
+        for p in gone { ix.db.transaction { mut db => forget_source(mut db, p)? }? }
+    }
+    report
+}
+
+fn load_sources(mut db: bsqlite.Database) -> Map<str, SourceRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<str, SourceRow> = Map.new()
+    let rs = db.query("SELECT path, harness, size, mtime, offset, inode, state, skipped FROM sources")?
+    for r in 0..rs.len() {
+        out.insert(cell_str(rs, r, 0), SourceRow {
+            harness: cell_str(rs, r, 1),
+            size: cell_i64(rs, r, 2).to_u64(),
+            mtime: cell_i64(rs, r, 3),
+            offset: cell_i64(rs, r, 4).to_u64(),
+            inode: cell_i64(rs, r, 5).to_u64(),
+            state: cell_str(rs, r, 6),
+            skipped: cell_i64(rs, r, 7).to_u64(),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Turn outline lines (built at ingest, stored in `turns.outline_line`)
+// ---------------------------------------------------------------------------
+
+/// Tools whose touched files the outline names.
+const EDIT_TOOLS: [str; 8] = ["Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch", "edit", "write", "patch"]
+/// Tools whose command and outcomes the outline shows. Their calls abbreviate as `$ <command>`.
+const SHELL_TOOLS: [str; 5] = ["Bash", "shell", "exec_command", "local_shell", "bash"]
+
+fn is_in(name: str, set: [str]) -> bool {
+    for s in set { if s == name { return true } }
+    false
+}
+
+fn first_text_line(s: str) -> str {
+    for l in s.lines() {
+        let t = l.trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+struct ToolGroup {
+    name: str
+    count: u64
+    files: Vec<str>
+    cmd: str
+    mixed: bool
+    marks: str
+    errors: u64
+}
+
+fn short_command(headline: str) -> str {
+    let h = headline.trim()
+    let body = if h.starts_with("$ ") { h[2..h.len()].trim() } else { h }
+    let words: Vec<str> = []
+    for w in body.split(" ") {
+        if w.is_empty() { continue }
+        words.push(w.clone())
+        if words.len() == 2 { break }
+    }
+    threadhop.model.clip(std.text.join(words, " "), 30)
+}
+
+/// One line describing a turn: `"prompt"  Tool×n files  Bash cmd ✗→✓  "last reply"`.
+pub fn turn_outline(evs: [threadhop.model.Event]) -> str {
+    let prompt: str = ""
+    let reply: str = ""
+    let groups: Vec<ToolGroup> = []
+    for e in evs {
+        match e.kind {
+            .Prompt => if prompt.is_empty() { prompt = first_text_line(e.text) },
+            .Reply => { let l = first_text_line(e.text); if !l.is_empty() { reply = l } }
+            .Thinking => (),
+            .ToolCall => {
+                let gi = group_index(mut groups, e.tool)
+                groups[gi].count += 1
+                if is_in(e.tool, EDIT_TOOLS) {
+                    for p in e.paths {
+                        let b = threadhop.adapters.basename(p)
+                        if !groups[gi].files.contains(b) { groups[gi].files.push(b) }
+                    }
+                }
+                if is_in(e.tool, SHELL_TOOLS) {
+                    let c = short_command(threadhop.model.first_line(e.text))
+                    if groups[gi].count == 1 { groups[gi].cmd = c } else if groups[gi].cmd != c { groups[gi].mixed = true }
+                }
+            }
+            .ToolResult => {
+                if e.tool.is_empty() { continue }
+                let gi = group_index(mut groups, e.tool)
+                if e.is_error { groups[gi].errors += 1 }
+                if is_in(e.tool, SHELL_TOOLS) {
+                    let m = if e.is_error { "✗" } else { "✓" }
+                    if !groups[gi].marks.ends_with(m) {
+                        if !groups[gi].marks.is_empty() { groups[gi].marks.push("→") }
+                        groups[gi].marks.push(m)
+                    }
+                }
+            }
+        }
+    }
+    let parts: Vec<str> = ["\"${threadhop.model.clip(prompt, 60)}\""]
+    for g in groups {
+        if g.count == 0 { continue }
+        let s = g.name.clone()
+        if g.count > 1 { s.push("×${g.count}") }
+        let shown: u64 = 0
+        for f in g.files {
+            if shown == 3 { break }
+            s.push(" ${f}")
+            shown += 1
+        }
+        if g.files.len() > shown { s.push(" +${g.files.len() - shown}") }
+        if is_in(g.name, SHELL_TOOLS) {
+            if !g.mixed && !g.cmd.is_empty() { s.push(" ${g.cmd}") }
+            if !g.marks.is_empty() { s.push(" ${g.marks}") }
+        } else if g.errors > 0 {
+            s.push(" ✗")
+        }
+        parts.push(s)
+    }
+    if !reply.is_empty() { parts.push("\"${threadhop.model.clip(reply, 60)}\"") }
+    std.text.join(parts, "  ")
+}
+
+fn group_index(mut groups: Vec<ToolGroup>, name: str) -> u64 {
+    for i in 0..groups.len() { if groups[i].name == name { return i } }
+    groups.push(ToolGroup { name: name.clone(), count: 0, files: [], cmd: "", mixed: false, marks: "", errors: 0 })
+    groups.len() - 1
+}
+
+fn rebuild_turn(mut db: bsqlite.Database, session: str, turn: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Only the head of each text matters for the line; large tool outputs stay in the table.
+    let rs = db.query_params(
+        "SELECT session_id, turn, n, kind, ts, tool, paths, is_error, call_id, substr(text, 1, 600) FROM events WHERE session_id = ? AND turn = ? ORDER BY n",
+        [text(session), int(turn)],
+    )?
+    let evs: Vec<threadhop.model.Event> = []
+    for r in 0..rs.len() { evs.push(event_row(rs, r)) }
+    let started = if evs.len() > 0 { evs[0].ts.clone() } else { "" }
+    let line = turn_outline(evs.view_of())
+    let _ = db.exec_params("INSERT OR REPLACE INTO turns(session_id, n, started_at, outline_line) VALUES (?, ?, ?, ?)", [text(session), int(turn), text(started), text(line)])?
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+pub fn Index.session(mut ix: Index, id: str) -> Option<threadhop.model.Session> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query_params("SELECT id, harness, source_path, cwd, title, started_at, updated_at, turn_count FROM sessions WHERE id = ?", [text(id)])?
+    if rs.len() == 0 { return .None }
+    .Some(threadhop.model.Session {
+        id: cell_str(rs, 0, 0),
+        harness: threadhop.model.Harness.parse(cell_str(rs, 0, 1)) ?? .Claude,
+        source_path: cell_str(rs, 0, 2),
+        cwd: cell_str(rs, 0, 3),
+        title: cell_str(rs, 0, 4),
+        started_at: cell_str(rs, 0, 5),
+        updated_at: cell_str(rs, 0, 6),
+        turn_count: cell_i64(rs, 0, 7).to_u64(),
+    })
+}
+
+/// Every event of a session in turn and event order.
+pub fn Index.session_events(mut ix: Index, session: str) -> Vec<threadhop.model.Event> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query_params("SELECT ${EVENT_COLUMNS} FROM events WHERE session_id = ? ORDER BY turn, n", [text(session)])?
+    let out: Vec<threadhop.model.Event> = []
+    for r in 0..rs.len() { out.push(event_row(rs, r)) }
+    out
+}
+
+pub fn Index.turns(mut ix: Index, session: str) -> Vec<threadhop.model.Turn> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query_params("SELECT session_id, n, started_at, outline_line FROM turns WHERE session_id = ? ORDER BY n", [text(session)])?
+    let out: Vec<threadhop.model.Turn> = []
+    for r in 0..rs.len() {
+        out.push(threadhop.model.Turn { session: cell_str(rs, r, 0), n: cell_i64(rs, r, 1).to_u64(), started_at: cell_str(rs, r, 2), outline_line: cell_str(rs, r, 3) })
+    }
+    out
+}
+
+/// Records the source's adapter skipped, plus events dropped before a first prompt.
+pub fn Index.skipped(mut ix: Index, path: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query_params("SELECT skipped FROM sources WHERE path = ?", [text(path)])?
+    cell_i64(rs, 0, 0).to_u64()
+}
+
+pub fn Index.count(mut ix: Index, sql: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query(sql)?
+    cell_i64(rs, 0, 0).to_u64()
+}
+
+/// Events matching an FTS5 expression, best BM25 first. Quote user terms before passing them.
+pub fn Index.match_events(mut ix: Index, expr: str, limit: u64) -> Vec<threadhop.model.Event> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query_params(
+        "SELECT e.session_id, e.turn, e.n, e.kind, e.ts, e.tool, e.paths, e.is_error, e.call_id, e.text FROM events_fts JOIN events e ON e.rowid = events_fts.rowid WHERE events_fts MATCH ? ORDER BY bm25(events_fts) LIMIT ?",
+        [text(expr), int(limit)],
+    )?
+    let out: Vec<threadhop.model.Event> = []
+    for r in 0..rs.len() { out.push(event_row(rs, r)) }
+    out
+}
+
+/// `"term"` with inner quotes doubled: a safe FTS5 phrase for one user term.
+pub fn quote_term(term: str) -> str {
+    "\"${term.replace("\"", "\"\"")}\""
+}

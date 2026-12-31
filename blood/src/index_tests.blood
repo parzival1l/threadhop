@@ -1,0 +1,396 @@
+namespace threadhop.index
+
+const FIXTURE: str = "tests/fixtures/claude/-home-dev-proj/11111111-aaaa-4bbb-8ccc-000000000001.jsonl"
+const SID: str = "11111111-aaaa-4bbb-8ccc-000000000001"
+
+/// One comparable line per event: address, kind, tool, error flag, call ID, paths and text.
+fn sigs(evs: [threadhop.model.Event]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in evs {
+        out.push("t${e.turn}.e${e.n} ${e.kind.name()} ${e.tool} ${e.is_error} ${e.call_id} [${std.text.join(e.paths, ",")}] ${e.text}")
+    }
+    out
+}
+
+fn outline_lines(ts: [threadhop.model.Turn]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in ts { out.push("t${t.n} ${t.started_at} ${t.outline_line}") }
+    out
+}
+
+fn append_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+/// Rewrites `path` in place (same inode).
+fn overwrite_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+fn fixture_lines() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for l in std.sys.Fs.read_text(FIXTURE)?.lines() { out.push("${l}\n") }
+    out
+}
+
+fn join_lines(ls: [str], from: u64, to: u64) -> str {
+    let s: str = ""
+    for i in from..to { s.push(ls[i]) }
+    s
+}
+
+fn matches(mut ix: Index, term: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    for e in ix.match_events(quote_term(term), 50)? { out.push("t${e.turn}.e${e.n}") }
+    out.sort()
+    out
+}
+
+test "fixture ingest: numbering, merge, tool names, session and skips" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ix = Index.open(dir.join("cache/index.db")?)?
+        defer Index.close(move ix)
+        let r = ix.ingest(FIXTURE, .Claude)?
+        assert r.status == .Read
+        assert r.skipped == 2
+        assert ix.skipped(FIXTURE)? == 2
+        let evs = ix.session_events(SID)?
+        let s = sigs(evs.view_of())
+        assert s.len() == 17
+        assert s[0] == "t1.e1 prompt  false  [] Why is parseByteRange slow?"
+        assert s[1] == "t1.e2 thinking  false  [] The user asks about speed."
+        assert s[4] == "t1.e5 tool_result Read false toolu_01 [] def parse_byte_range(raw):\n    return raw.split()"
+        assert s[5] == "t1.e6 reply  false  [] The parser\n\nre-reads the whole file."
+        assert s[7] == "t1.e8 tool_result Bash true toolu_02 [] FAILED test_offsets - 1 failed"
+        assert s[12] == "t1.e13 reply  false  [] Fixed: offsets are cached now.\nDetails follow."
+        assert s[13] == "t2.e1 prompt  false  [] now port it to Blood"
+        assert s[14] == "t2.e2 reply  false  [] Porting now."
+        assert s[15] == "t3.e1 prompt  false  [] /review src"
+        assert s[16] == "t3.e2 reply  false  [] Reviewed."
+        let sess = ix.session(SID)?
+        assert sess.is_some()
+        if sess is .Some(x) {
+            assert x.harness == .Claude
+            assert x.turn_count == 3
+            assert x.cwd == "/home/dev/proj"
+            assert x.title == "Speed up the transcript parser"
+            assert x.started_at == "2026-03-01T10:00:00.000Z"
+            assert x.updated_at == "2026-03-01T10:03:01.000Z"
+            assert x.source_path == FIXTURE
+        }
+    }
+}
+
+test "fixture ingest: outline lines are stored per turn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ix = Index.open(dir.join("index.db")?)?
+        defer Index.close(move ix)
+        let _ = ix.ingest(FIXTURE, .Claude)?
+        let lines = outline_lines(ix.turns(SID)?.view_of())
+        assert lines.len() == 3
+        assert lines[0] == "t1 2026-03-01T10:00:00.000Z \"Why is parseByteRange slow?\"  Read  Bash×2 pytest tests/test_indexer.py ✗→✓  Edit indexer.py  \"Fixed: offsets are cached now.\""
+        assert lines[1] == "t2 2026-03-01T10:02:00.000Z \"now port it to Blood\"  \"Porting now.\""
+        assert lines[2] == "t3 2026-03-01T10:03:00.000Z \"/review src\"  \"Reviewed.\""
+    }
+}
+
+test "fixture ingest: FTS finds split code tokens and none of the skipped text" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ix = Index.open(dir.join("index.db")?)?
+        defer Index.close(move ix)
+        let _ = ix.ingest(FIXTURE, .Claude)?
+        // camelCase prompt (split at ingest) and snake_case tool output (split natively).
+        assert std.text.join(matches(mut ix, "byte")?, ",") == "t1.e1,t1.e5"
+        assert std.text.join(matches(mut ix, "parseByteRange")?, ",") == "t1.e1,t1.e5"
+        // A path phrase: `tests/test_indexer.py` in the Bash calls does not match `src/indexer.py`.
+        assert std.text.join(matches(mut ix, "src/indexer.py")?, ",") == "t1.e4,t1.e9"
+        assert std.text.join(matches(mut ix, "indexer.py")?, ",") == "t1.e11,t1.e4,t1.e7,t1.e9"
+        // The merged reply is one event and matches words from both chunks.
+        assert std.text.join(matches(mut ix, "parser")?, ",") == "t1.e6"
+        assert std.text.join(matches(mut ix, "whole")?, ",") == "t1.e6"
+        for gone in ["PLUMBING", "SIDECHAIN", "AGENT", "interrupted", "Caveat", "brand"] {
+            assert matches(mut ix, gone)?.len() == 0
+        }
+        // Original text is kept for display: no split tokens leak into events.text.
+        let evs = ix.session_events(SID)?
+        assert evs[0].text == "Why is parseByteRange slow?"
+    }
+}
+
+test "unchanged source is not read again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ix = Index.open(dir.join("index.db")?)?
+        defer Index.close(move ix)
+        let _ = ix.ingest(FIXTURE, .Claude)?
+        let r = ix.ingest(FIXTURE, .Claude)?
+        assert r.status == .Unchanged
+        assert r.events == 0
+        assert ix.count("SELECT count(*) FROM events")? == 17
+    }
+}
+
+test "incremental ingest at every line split equals one full ingest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lines = fixture_lines()?
+        let full = Index.open(dir.join("full.db")?)?
+        defer Index.close(move full)
+        let _ = full.ingest(FIXTURE, .Claude)?
+        let want = sigs(full.session_events(SID)?.view_of())
+        let want_turns = outline_lines(full.turns(SID)?.view_of())
+        let path = dir.join("${SID}.jsonl")?
+        for k in 1..lines.len() {
+            overwrite_file(path, join_lines(lines.view_of(), 0, k))?
+            let db = dir.join("split-${k}.db")?
+            let ix = Index.open(db)?
+            defer Index.close(move ix)
+            let first = ix.ingest(path, .Claude)?
+            let before = sigs(ix.session_events(SID)?.view_of())
+            append_file(path, join_lines(lines.view_of(), k, lines.len()))?
+            let second = ix.ingest(path, .Claude)?
+            let got = sigs(ix.session_events(SID)?.view_of())
+            let got_turns = outline_lines(ix.turns(SID)?.view_of())
+            let skipped = ix.skipped(path)?
+            let whole = matches(mut ix, "whole")?
+            let parser = matches(mut ix, "parser")?
+            // Appending reads on from the cursor; it never reindexes.
+            assert second.status == .Read
+            assert got == want
+            assert got_turns == want_turns
+            assert skipped == 2
+            assert first.skipped + second.skipped == 2
+            // Earlier events keep their addresses (merged text may only grow).
+            for i in 0..before.len() {
+                let head = before[i]
+                assert got[i].starts_with(head)
+            }
+            // A reply split across the two reads is one event in the FTS index, with both halves.
+            assert std.text.join(whole, ",") == "t1.e6"
+            assert std.text.join(parser, ",") == "t1.e6"
+        }
+    }
+}
+
+test "partial last line waits for the next ingest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lines = fixture_lines()?
+        let path = dir.join("${SID}.jsonl")?
+        let ix = Index.open(dir.join("index.db")?)?
+        defer Index.close(move ix)
+        // Lines 1-3 (the prompt is line 3) plus the thinking line without its newline.
+        let thinking = lines[3]
+        let head = join_lines(lines.view_of(), 0, 3)
+        overwrite_file(path, "${head}${thinking[0..thinking.len() - 1]}")?
+        let r1 = ix.ingest(path, .Claude)?
+        assert r1.events == 1
+        assert ix.count("SELECT offset FROM sources")? == head.len()
+        let r2 = ix.ingest(path, .Claude)?
+        assert r2.status == .Unchanged
+        append_file(path, "\n")?
+        let r3 = ix.ingest(path, .Claude)?
+        assert r3.status == .Read
+        assert r3.events == 1
+        let s = sigs(ix.session_events(SID)?.view_of())
+        assert s.len() == 2
+        assert s[1] == "t1.e2 thinking  false  [] The user asks about speed."
+    }
+}
+
+test "a shrunk file is reindexed and its old FTS rows are gone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lines = fixture_lines()?
+        let path = dir.join("${SID}.jsonl")?
+        let ix = Index.open(dir.join("index.db")?)?
+        defer Index.close(move ix)
+        overwrite_file(path, join_lines(lines.view_of(), 0, lines.len()))?
+        let _ = ix.ingest(path, .Claude)?
+        assert matches(mut ix, "Reviewed")?.len() == 1
+        // Same inode, fewer bytes, different content.
+        let short = r#"{"type":"user","uuid":"n1","timestamp":"2026-04-01T00:00:00.000Z","message":{"role":"user","content":"a fresh start"}}"#
+        overwrite_file(path, "${short}\n")?
+        let r = ix.ingest(path, .Claude)?
+        assert r.status == .Reindexed
+        let s = sigs(ix.session_events(SID)?.view_of())
+        assert s.len() == 1
+        assert s[0] == "t1.e1 prompt  false  [] a fresh start"
+        assert matches(mut ix, "Reviewed")?.len() == 0
+        assert matches(mut ix, "byte")?.len() == 0
+        assert matches(mut ix, "fresh")?.len() == 1
+        assert ix.count("SELECT count(*) FROM turns")? == 1
+        assert ix.skipped(path)? == 0
+        if ix.session(SID)? is .Some(x) {
+            assert x.turn_count == 1
+            assert x.started_at == "2026-04-01T00:00:00.000Z"
+            assert x.title == ""
+        } else {
+            assert false
+        }
+    }
+}
+
+test "a replaced file (new inode) is reindexed even when it grew" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lines = fixture_lines()?
+        let path = dir.join("${SID}.jsonl")?
+        let ix = Index.open(dir.join("index.db")?)?
+        defer Index.close(move ix)
+        overwrite_file(path, join_lines(lines.view_of(), 0, 5))?
+        let _ = ix.ingest(path, .Claude)?
+        let tmp = dir.join("replacement.tmp")?
+        overwrite_file(tmp, join_lines(lines.view_of(), 0, lines.len()))?
+        std.sys.Fs.rename(tmp, path)?
+        let r = ix.ingest(path, .Claude)?
+        assert r.status == .Reindexed
+        assert ix.session_events(SID)?.len() == 17
+        assert ix.count("SELECT count(*) FROM events WHERE turn = 1 AND n = 1")? == 1
+    }
+}
+
+test "a deleted file drops its session" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("${SID}.jsonl")?
+        let ix = Index.open(dir.join("index.db")?)?
+        defer Index.close(move ix)
+        overwrite_file(path, std.sys.Fs.read_text(FIXTURE)?)?
+        let _ = ix.ingest(path, .Claude)?
+        std.sys.Fs.remove(path)?
+        let r = ix.ingest(path, .Claude)?
+        assert r.status == .Missing
+        assert ix.session(SID)?.is_none()
+        assert ix.count("SELECT count(*) FROM events")? == 0
+        assert ix.count("SELECT count(*) FROM sources")? == 0
+        assert matches(mut ix, "byte")?.len() == 0
+    }
+}
+
+test "events before the first prompt are dropped and counted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("abcdef12.jsonl")?
+        let ix = Index.open(dir.join("index.db")?)?
+        defer Index.close(move ix)
+        let a = r#"{"type":"assistant","uuid":"a0","message":{"id":"m0","content":[{"type":"text","text":"orphan reply"}]}}"#
+        let u = r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"first question"}}"#
+        overwrite_file(path, "${a}\n${u}\n")?
+        let r = ix.ingest(path, .Claude)?
+        assert r.skipped == 1
+        let s = sigs(ix.session_events("abcdef12")?.view_of())
+        assert s.len() == 1
+        assert s[0] == "t1.e1 prompt  false  [] first question"
+    }
+}
+
+test "refresh discovers sources, skips subagents and drops vanished files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ix = Index.open(dir.join("index.db")?)?
+        defer Index.close(move ix)
+        let r = ix.refresh(Roots { claude: "tests/fixtures/claude" })?
+        assert r.sources == 1
+        assert r.changed == 1
+        assert r.events == 17
+        assert r.errors.len() == 0
+        assert ix.count("SELECT count(*) FROM sessions")? == 1
+        assert matches(mut ix, "zebraquokka")?.len() == 0
+        let again = ix.refresh(Roots { claude: "tests/fixtures/claude" })?
+        assert again.changed == 0
+        // A root whose file went away.
+        let root = dir.join("projects")?
+        std.sys.Fs.make_dir_all("${root}/-p")?
+        let path = "${root}/-p/abcdef12.jsonl"
+        overwrite_file(path, "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hello\"}}\n")?
+        let _ = ix.refresh(Roots { claude: root.clone() })?
+        assert ix.session("abcdef12")?.is_some()
+        // The fixture source is not under this root, so it was dropped too.
+        assert ix.session(SID)?.is_none()
+        std.sys.Fs.remove(path)?
+        let _ = ix.refresh(Roots { claude: root.clone() })?
+        assert ix.session("abcdef12")?.is_none()
+        assert ix.count("SELECT count(*) FROM sources")? == 0
+    }
+}
+
+test "a corrupt cache is deleted and rebuilt" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = dir.join("index.db")?
+        std.sys.write_text(db, "this is not a database, just junk bytes that fill a page or so")?
+        let ix = Index.open(db)?
+        defer Index.close(move ix)
+        let r = ix.ingest(FIXTURE, .Claude)?
+        assert r.events == 17
+    }
+}
+
+test "a cache from another schema version is rebuilt" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = dir.join("index.db")?
+        {
+            let ix = Index.open(db)?
+            defer Index.close(move ix)
+            let _ = ix.ingest(FIXTURE, .Claude)?
+            let _ = ix.db.exec("PRAGMA user_version = 999;")?
+        }
+        let ix2 = Index.open(db)?
+        defer Index.close(move ix2)
+        assert ix2.count("SELECT count(*) FROM events")? == 0
+        assert ix2.count("PRAGMA user_version")? == SCHEMA_VERSION.to_u64()
+    }
+}
+
+fn e(k: threadhop.model.Kind, tool: str, move paths: Vec<str>, err: bool, text: str) -> threadhop.model.Event {
+    threadhop.model.Event { session: "s", turn: 1, n: 1, kind: k, ts: "", tool: tool.clone(), paths, is_error: err, call_id: "", text: text.clone() }
+}
+
+test "turn_outline groups tools, names edited files and collapses outcomes" {
+    let evs: Vec<threadhop.model.Event> = [
+        e(.Prompt, "", [], false, "\n  first line of a prompt that is long enough to be cut somewhere after sixty chars\nsecond"),
+        e(.ToolCall, "Read", ["/a/one.ts"], false, "Reading one.ts\n{}"),
+        e(.ToolCall, "Read", ["/a/two.ts"], false, "Reading two.ts\n{}"),
+        e(.ToolCall, "Write", ["/a/x.blood"], false, "Writing x.blood\n{}"),
+        e(.ToolCall, "Write", ["/b/x.blood"], false, "Writing x.blood\n{}"),
+        e(.ToolResult, "Write", [], true, "denied"),
+        e(.ToolCall, "Bash", [], false, "$ blood test -k foo\n{}"),
+        e(.ToolResult, "Bash", [], true, "fail"),
+        e(.ToolResult, "Bash", [], true, "fail"),
+        e(.ToolCall, "Bash", [], false, "$ git status\n{}"),
+        e(.ToolResult, "Bash", [], false, "ok"),
+        e(.Reply, "", [], false, "first reply"),
+        e(.Reply, "", [], false, "\nlast reply wins"),
+    ]
+    let line = turn_outline(evs.view_of())
+    assert line == "\"first line of a prompt that is long enough to be cut somewhe…\"  Read×2  Write×2 x.blood ✗  Bash×2 ✗→✓  \"last reply wins\""
+    let only: Vec<threadhop.model.Event> = [e(.Prompt, "", [], false, "just asking")]
+    assert turn_outline(only.view_of()) == "\"just asking\""
+}
+
+test "quote_term makes a safe phrase" {
+    assert quote_term("a\"b") == "\"a\"\"b\""
+    assert quote_term("NOT") == "\"NOT\""
+}

@@ -1,0 +1,4 @@
+.blood/
+*.exe
+*.o
+!AGENTS.md
