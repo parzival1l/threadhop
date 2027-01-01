@@ -15,10 +15,10 @@ and asserts each golden fact with `tools/call`:
     and the session outline names the edited file on those turns
   - fail_then_pass: `read <turn> tool=<shell tool>` shows the command failing (✗) and then
     passing (✓), and the turn's outline line shows `✗→✓`
-  - absent_terms: `find` returns no hits, also with include_subagents
-  - child_sessions and subagent_terms: a subagent's term is found only with include_subagents,
+  - absent_terms: `find` returns no hits, also with depth=deep
+  - child_sessions and subagent_terms: a subagent's term is found only with depth=deep,
     in its child session, marked as a subagent of its parent; the child is left out of the
-    session list unless include_subagents, its outline names its parent, and the parent's
+    session list unless depth=deep, its outline names its parent, and the parent's
     outline lists it under the turn that spawned it
   - sessions: `outline` lists each golden session with its harness and cwd (and title where
     the harness stores one); turn counts and per-turn event kinds match the manifest
@@ -261,13 +261,13 @@ def check_all(srv, g, c):
     for t in g["absent_terms"]:
         text = srv.tool("find", {"query": t["term"], "limit": 50})
         c.check(not hits(text), f"find {t['term']} -> nothing ({t['harness']} {t['where']})", f"got: {body(text)[:3]}")
-        text = srv.tool("find", {"query": t["term"], "limit": 50, "include_subagents": True, "kind": ["prompt", "reply", "thinking", "tool_call", "tool_result"]})
-        c.check(not hits(text), f"find {t['term']} include_subagents -> nothing ({t['harness']} {t['where']})", f"got: {body(text)[:3]}")
+        text = srv.tool("find", {"query": t["term"], "limit": 50, "depth": "deep", "kind": ["prompt", "reply", "thinking", "tool_call", "tool_result"]})
+        c.check(not hits(text), f"find {t['term']} depth=deep -> nothing ({t['harness']} {t['where']})", f"got: {body(text)[:3]}")
 
-    # Subagents: child sessions, hidden unless asked for.
+    # Subagents: child sessions, searched only at depth=deep.
     children = g.get("child_sessions", [])
     shorts = {}
-    full = body(srv.tool("outline", {"limit": 100, "include_subagents": True}))
+    full = body(srv.tool("outline", {"limit": 100, "depth": "deep"}))
     plain = body(srv.tool("outline", {"limit": 100}))
     for l in full:
         for x in sessions + children:
@@ -275,20 +275,20 @@ def check_all(srv, g, c):
                 shorts[x["id"]] = l.split("  ")[0]
     for t in g.get("subagent_terms", []):
         hs = hits(srv.tool("find", {"query": t["term"], "limit": 50}))
-        c.check(not hs, f"find {t['term']} -> nothing by default ({t['harness']} {t['where']})", f"got {hs}")
-        text = srv.tool("find", {"query": t["term"], "limit": 50, "include_subagents": True})
+        c.check(not hs, f"find {t['term']} -> nothing at the default depth, shallow ({t['harness']} {t['where']})", f"got {hs}")
+        text = srv.tool("find", {"query": t["term"], "limit": 50, "depth": "deep"})
         hs = hits(text)
         want = (t["session"], t["turn"], t["event"])
         parent = next((x["parent"] for x in children if x["id"] == t["session"]), "")
         ok = len(hs) == 1 and addr(hs[0], sessions + children) == want and hs[0][3] == t["kind"] \
             and f"subagent of {shorts.get(parent, '?')}  " in body(text)[0]
-        c.check(ok, f"find {t['term']} include_subagents -> {t['harness']} child {t['session']} t{t['turn']}.e{t['event']}, marked as a subagent", f"got {body(text)[:2]}")
+        c.check(ok, f"find {t['term']} depth=deep -> {t['harness']} child {t['session']} t{t['turn']}.e{t['event']}, marked as a subagent", f"got {body(text)[:2]}")
     for x in children:
         cs, ps = shorts.get(x["id"]), shorts.get(x["parent"])
         name = f"{x['harness']} child {x['id']} of {by_id[x['parent']]['key']}"
         line = next((l for l in full if cs and l.startswith(cs + "  ")), "")
         c.check(cs is not None and f"  subagent of {ps}" in line and not any(l.startswith(f"{cs}  ") for l in plain),
-                f"outline lists {name} only with include_subagents, marked with its parent", f"got: {line!r}")
+                f"outline lists {name} only with depth=deep, marked with its parent", f"got: {line!r}")
         head = body(srv.tool("outline", {"address": x["id"]}))
         c.check(bool(head) and f"  subagent of {ps}" in head[0] and f"  {len(x['turns'])} turn" in head[0], f"outline {name}: the header names the parent", f"got: {head[:1]}")
         got = {}
