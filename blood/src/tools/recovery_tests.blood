@@ -1,0 +1,48 @@
+namespace threadhop.tools
+
+// Regression tests for the robustness report, the index: a source found under a new path.
+// Helpers (Conv, corpus, call, addrs, ...) come from common_tests.blood.
+
+fn event_count(mut ix: threadhop.index.Index, sid: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    ix.count("SELECT count(*) FROM events WHERE session_id = '${sid}'")?
+}
+
+test "a source found under a new path replaces its session instead of duplicating it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-dup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let events = event_count(mut ix, S1)?
+        let events2 = event_count(mut ix, S2)?
+        assert events == 7
+        // Moved to another project directory (Claude Code names a session by its file).
+        std.sys.Fs.make_dir_all("${projects(home)}/-home-dev-moved")?
+        let moved = "${projects(home)}/-home-dev-moved/${S1}.jsonl"
+        std.sys.Fs.rename("${projects(home)}/-home-dev-x/${S1}.jsonl", moved)?
+        let _ = ix.refresh(roots(home))?
+        assert event_count(mut ix, S1)? == events
+        assert call(mut ix, "outline", "{\"address\":\"aaaa0001\"}", home)?.text.contains("  2 turns  ")
+        // The same root spelled differently: trailing slash, `..`, through a symlink.
+        std.sys.Fs.symlink(home, "${home}-link")?
+        defer { let _ = try std.sys.Fs.remove("${home}-link") }
+        for root in ["${projects(home)}/", "${home}/.claude/../.claude/projects", "${home}-link/.claude/projects"] {
+            let _ = ix.refresh(threadhop.index.Roots { claude: root.clone() })?
+            assert event_count(mut ix, S1)? == events
+            assert event_count(mut ix, S2)? == events2
+        }
+        // A copy takes the session over; when the original grows again, the session holds
+        // all of the original, not just its new lines.
+        std.sys.write_text("${projects(home)}/-home-dev-x/${S1}.jsonl", std.sys.Fs.read_text(moved)?)?
+        let _ = ix.refresh(roots(home))?
+        assert event_count(mut ix, S1)? == events
+        let c = Conv { sid: S1, cwd: "/home/dev/web", k: 100 }
+        c.prompt("2026-05-02T10:00:00Z", "one more turn")
+        append_file(moved, c.text())?
+        let _ = ix.refresh(roots(home))?
+        assert event_count(mut ix, S1)? == events + 1
+        assert call(mut ix, "outline", "{\"address\":\"aaaa0001\"}", home)?.text.contains("  3 turns  ")
+    }
+}

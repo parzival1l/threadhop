@@ -157,6 +157,8 @@ events(rowid PK, session_id, turn, n, kind, ts, tool, paths, is_error, call_id, 
 events_fts(text)  external-content FTS5 over events.text, tokenize = unicode61
 ```
 
+Harness roots are resolved to absolute paths without symlinks before they are scanned, so one directory yields the same source paths however `$HOME` is spelled (trailing slash, relative, through a symlink). A session belongs to the source that last wrote it (`sessions.source_path`). When a source read from its start writes to a session another source owns (a moved Codex rollout, a copied file), the session is dropped and rebuilt from the new source instead of getting its events twice; when a source read from its cursor meets a session that another source took over, it is read again from its start.
+
 Before each tool call (at most once a second), the server stats every source. A file that grew is read from its stored offset; a file that shrank or changed inode is reindexed from the start; a partial last line waits for the next call. No daemon or watcher runs.
 
 The tokenizer must split code text the way people search it: `parseByteRange` also indexes `parse`, `byte` and `range`, and `auth/session.ts` indexes `auth`, `session` and `ts`. Since the engine's tokenizer options are limited, ThreadHop writes this split text into the indexed column and keeps the original text for display.

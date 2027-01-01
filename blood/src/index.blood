@@ -368,8 +368,21 @@ fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harn
     defer { if !released { rollback_source(mut db) } }
     if status == .Reindexed { drop_source_sessions(mut db, path)? }
     let total = IngestReport { status, events: 0, skipped: 0 }
+    let from_start = cursor == 0 && state.is_empty()
     loop {
         let batch = read_source(harness, threadhop.adapters.Source { path: path.clone(), size, cursor, state: state.clone() })?
+        if !from_start && owned_elsewhere(mut db, path, batch)? {
+            // Another source took over one of this source's sessions (see `claim_sessions`):
+            // read this one again from the start so the session gets all of it.
+            let _ = db.exec("ROLLBACK TO source")?
+            drop_source_sessions(mut db, path)?
+            from_start = true
+            cursor = 0
+            state = ""
+            prev_skipped = 0
+            total = IngestReport { status: .Reindexed, events: 0, skipped: 0 }
+            continue
+        }
         let more = batch.more && batch.cursor > cursor
         cursor = batch.cursor
         state = batch.state.clone()
@@ -418,8 +431,38 @@ fn load_tail(mut db: bsqlite.Database, session: str) -> Tail needs { std.sys.Fs 
     }
 }
 
+/// The IDs of the sessions a batch writes to.
+fn batch_sessions(batch: threadhop.adapters.Batch) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for m in batch.sessions { if seen.insert(m.id.clone()) { out.push(m.id.clone()) } }
+    for ev in batch.events { if seen.insert(ev.session.clone()) { out.push(ev.session.clone()) } }
+    out
+}
+
+/// Whether a session the batch writes to belongs to another source.
+fn owned_elsewhere(mut db: bsqlite.Database, path: str, batch: threadhop.adapters.Batch) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    for id in batch_sessions(batch) {
+        let rs = db.query_params("SELECT source_path FROM sessions WHERE id = ?", [text(id)])?
+        if rs.len() > 0 && cell_str(rs, 0, 0) != path { return true }
+    }
+    false
+}
+
+/// Drops the batch's sessions that another source owns, so this source's events replace
+/// them instead of following them. A source reachable under a new path (a moved or copied
+/// file) would otherwise add every event a second time. Only called when the source is
+/// read from its start, so the session ends up holding all of it.
+fn claim_sessions(mut db: bsqlite.Database, path: str, batch: threadhop.adapters.Batch) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for id in batch_sessions(batch) {
+        let rs = db.query_params("SELECT source_path FROM sessions WHERE id = ?", [text(id)])?
+        if rs.len() > 0 && cell_str(rs, 0, 0) != path { drop_session(mut db, id)? }
+    }
+}
+
 fn apply_batch(mut db: bsqlite.Database, pos: SourcePos, batch: threadhop.adapters.Batch) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error } {
     for id in batch.resets { drop_session(mut db, id)? }
+    claim_sessions(mut db, pos.path, batch)?
     for m in batch.sessions { upsert_session(mut db, m, pos)? }
     let ins = db.prepare("INSERT INTO events(session_id, turn, n, kind, ts, tool, paths, is_error, call_id, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
     let fts = match try db.prepare("INSERT INTO events_fts(rowid, text) VALUES (?, ?)") {
@@ -665,7 +708,7 @@ pub fn Index.refresh(mut ix: Index, roots: Roots) -> RefreshReport needs { std.s
     for pair in [(threadhop.model.Harness.Claude, roots.claude.clone()), (.Codex, roots.codex.clone()), (.Opencode, roots.opencode.clone()), (.Antigravity, roots.antigravity.clone())] {
         let harness = pair.0
         if pair.1.is_empty() { continue }
-        for path in discover(harness, pair.1) {
+        for path in discover(harness, canonical_root(pair.1)) {
             seen.insert(path.clone())
             report.sources += 1
             let row: Option<SourceRow> = match known.get_view(path) { .Some(r) => Option.Some(r.to_owned()), .None => .None }
@@ -690,6 +733,16 @@ pub fn Index.refresh(mut ix: Index, roots: Roots) -> RefreshReport needs { std.s
         for p in gone { ix.db.transaction { mut db => forget_source(mut db, p)? }? }
     }
     report
+}
+
+/// `root` as an absolute path with symlinks resolved, so one directory yields the same
+/// source paths however `$HOME` is spelled (trailing slash, relative, through a symlink).
+/// A root that cannot be resolved (it does not exist yet) is kept as it is.
+pub fn canonical_root(root: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.resolve(root) {
+        .Ok(r) => r,
+        .Err(_) => root.clone(),
+    }
 }
 
 fn load_sources(mut db: bsqlite.Database) -> Map<str, SourceRow> needs { std.sys.Fs } fails { bsqlite.Error } {
