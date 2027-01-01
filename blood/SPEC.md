@@ -10,7 +10,7 @@ In scope for v1:
 
 - Three read-only MCP tools over stdio: `find`, `outline`, `read`.
 - Sources: Claude Code first, then Codex, then OpenCode. Cursor is research only until its storage is understood.
-- Main-agent events only. Subagent and sidechain events are skipped.
+- Subagents are indexed as child sessions linked to their parent, and hidden by default: `find` and the `outline` session list leave them out unless `include_subagents=true`; `read` and `outline` of a child address always work.
 - BM25 full-text search. No embeddings, no LLM calls.
 - macOS on Apple Silicon (macOS 15+) and Linux x86-64.
 
@@ -31,6 +31,8 @@ A **session** is one native conversation: a Claude Code JSONL file, a Codex roll
 | `tool_result` | Tool output, an error flag, and the ID of the call it answers |
 
 Each event stores: session, turn number, event number, kind, timestamp, tool name (calls and results), paths (calls), error flag (results), text.
+
+A **subagent** (a Claude Code `Agent`/`Task` run, a Codex `spawn_agent` thread, an OpenCode `task` session, an Antigravity `invoke_subagent` conversation) is a **child session** with its own ID, turns and events, addressed like any session. It stores its `parent` session ID and, when the harness names it, an `agent` label (`Explore`, `general`, a Codex role or nickname). A **link** ties a child to the parent's tool call that spawned it, by call ID, so `outline` can name the spawning event `P/tN.eM`; a child without a link is placed under the parent turn that was running when it started. Children never change the parent's turn or event numbers.
 
 ### Addresses
 
@@ -69,13 +71,14 @@ Finds events by text and filters, ranked by BM25. Without `query`, it lists matc
 | `session` | string | all | Session address prefix |
 | `project` | string | all | Substring of the session's working directory |
 | `harness` | `claude` \| `codex` \| `opencode` \| `antigravity` | all | Source harness |
-| `kind` | list of event kinds | all | Restrict to these kinds |
+| `kind` | list of event kinds | `prompt`, `reply`, `thinking`, `tool_call` | Restrict to these kinds. Tool output is searched only when `tool_result` is listed |
 | `tool` | string | none | Tool name, case-insensitive (`Bash`, `Edit`) |
 | `path` | string | none | Substring of a path a tool call named |
 | `since` | string | none | `30m`, `7d`, or an ISO date |
 | `limit` | int 1–50 | 10 | Hits to return |
+| `include_subagents` | bool | false | Also search subagent (child) sessions. A child's hit shows `subagent of PARENT` after its kind label |
 
-At least one of `query` or a filter is required. Example:
+The default kinds apply with or without `query` (so `tool=Bash` alone lists Bash calls, not their output); add `kind=[tool_result]` to search tool output. A `session` filter covers that session's children too. At least one of `query` or a filter is required. Example:
 
 ```text
 find query="fts rebuild" project=threadhop kind=[reply,tool_call]
@@ -93,7 +96,7 @@ a1b2c3d4/t12.e9  reply           2d  threadhop  "The migration now rebuilds the 
 2. With quoted phrases, one AND MATCH over every term.
 3. Per term: BM25 is a sum of per-term scores, so each term runs as its own MATCH (quoted, at most 20,000 rows) and each event's scores are added up. A very common term (in over a fifth of the events and over 5,000 of them, counted once per server) is not scored; it counts as matched where an AND with a scored term finds it. Events are ordered by: matched every term, matched more quoted phrases, matched more terms, higher summed score.
 
-When only very common terms remain and ranking them exceeds the engine's limits, `find` lists the newest events that hold them all. BM25 weighs a match in a tool call's or result's tool name (indexed so `find Bash` finds Bash calls and results) a fifth of one in the text. Filters are plain SQL comparisons on `events` (`kind IN`, `tool = ? COLLATE NOCASE`, `ts >=`, a session ID range), not FTS5 column filters; project, harness and path filters are checked on the rows the MATCH returns, because the engine materializes every match for a function or a `sessions` join and fails on common terms. Snippets are cut by ThreadHop around the first match, about 160 bytes on one line; a tool call's snippet comes from its one-line abbreviation, or from its input when only the input matches. A query with no letters or digits, or a call with neither query nor filter, is an error.
+When only very common terms remain and ranking them exceeds the engine's limits, `find` lists the newest events that hold them all. BM25 weighs a match in a tool call's or result's tool name (indexed so `find Bash` finds Bash calls) a fifth of one in the text. The tool name is indexed as one token, lowercase with punctuation removed (`exec_command` → `execcommand`), and a query word matches it only as that whole token, so `command` does not match every Codex shell call. A query word with punctuation or camelCase inside (`exec_command`, `TodoWrite`) also searches its one-token form: passes 1–2 run once more with such words replaced, and pass 3 counts either form as the same term. Filters are plain SQL comparisons on `events` (`kind IN`, `tool = ? COLLATE NOCASE`, `ts >=`, a session ID range), not FTS5 column filters; project, harness and path filters are checked on the rows the MATCH returns, because the engine materializes every match for a function or a `sessions` join and fails on common terms. Snippets are cut by ThreadHop around the first match, about 160 bytes on one line; a tool call's snippet comes from its one-line abbreviation, or from its input when only the input matches. A query with no letters or digits, or a call with neither query nor filter, is an error.
 
 ### outline
 
@@ -105,7 +108,7 @@ Shows the shape of something without its content.
 | a session | One line per turn, newest last |
 | a turn, turn range or span | One line per event: address, kind, tool, ✗/✓ for results, first line, size |
 
-Parameters: `address` (optional), `project`, `harness`, `since` (these three filter the session list), `limit` (1–100, default 30: sessions to list, or a session's last turns). Event lines are bounded only by the budget; a cut list ends with `outline SESSION/tN.eM-tB`.
+Parameters: `address` (optional), `project`, `harness`, `since`, `include_subagents` (bool, default false: also list subagent sessions; these four apply to the session list only), `limit` (1–100, default 30: sessions to list, or a session's last turns). The session list leaves subagent sessions out by default and then ends with `Subagent sessions are hidden: include_subagents=true lists them.` when any exist. Event lines are bounded only by the budget; a cut list ends with `outline SESSION/tN.eM-tB`.
 
 ```text
 outline a1b2c3d4
@@ -120,6 +123,17 @@ Read a turn with read a1b2c3d4/t42
 ```
 
 Lines name full addresses so they can be passed to `read` as they are. A session's header line adds `N records skipped` when its source had malformed or unknown records.
+
+Subagents: a parent's header adds `N subagents`; a child's header (in the session list too) adds `subagent of P/tN.eM`, the parent's spawning call (`subagent of P` when no call is linked). In a parent's turn list, each child follows the turn that spawned it (a child without a linked call follows the last turn that started before it); in an event list, the spawning call's line ends with `→ sub CHILD`. A child's event list starts with `CHILD is a subagent of P/tN.eM`.
+
+```text
+outline 11111111
+
+11111111  claude  ~/work/claude-calc  updated 5h ago  4 turns  "Explain what add does in calc.py."  1 subagent
+11111111/t3  "Ask a subagent to review calc.py."  Agent  "Done."
+  11111111/t3.e2 → sub ad3f459a  general-purpose  "Review calc.py for style issues"  1 turn
+11111111/t4  "Summarize what we changed."  "We changed subtraction to addition in add."
+```
 
 A turn line holds: the prompt's first line (about 60 characters), tool counts with the files they touched, test or command outcomes (✗ for an error result, ✓ otherwise), and the last reply's first line. Turn lines are built at index time and stored, so `outline` is a lookup.
 
@@ -159,25 +173,30 @@ Only one server process writes the cache. `bsqlite` lets two writers open the sa
 
 ```text
 sources(path PK, harness, size, mtime, offset, inode)        ingest position per file or DB
-sessions(id PK, harness, source_path, cwd, title, started_at, updated_at, turn_count)
+sessions(id PK, harness, source_path, cwd, title, started_at, updated_at, turn_count, parent_id, agent)
+links(child_id PK, parent_id, call_id, agent, source_path)    a subagent's spawning tool call
 turns(session_id, n, started_at, outline_line, PK(session_id, n))
-events(rowid PK, session_id, turn, n, kind, ts, tool, paths, is_error, call_id, text)
-events_fts(text, tool)  external-content FTS5 over events.text and events.tool, tokenize = unicode61
+events(rowid PK, session_id, turn, n, kind, ts, tool, paths, is_error, call_id, text, part)
+events_fts(text, tool)          external-content FTS5 over part 0, tokenize = unicode61
+events_fts_results(text, tool)  the same over part 1
+events_fts_sub(text, tool)      the same over part 2
 events_ts         index on events(ts), for find without a query (newest first)
 ```
+
+`part` says which FTS table holds an event: 0 for a main session's prompt, reply, thinking or tool call, 1 for a main session's tool result, 2 for any event of a subagent session. `find` reads only the tables its kinds and `include_subagents` need, so leaving tool results and children out costs nothing at query time. A link comes from whichever side names it (the parent's tool result or the child's metadata) and is kept until its source is reindexed. The schema version is stored in `PRAGMA user_version` (6); a cache with another version is rebuilt.
 
 Harness roots are resolved to absolute paths without symlinks before they are scanned, so one directory yields the same source paths however `$HOME` is spelled (trailing slash, relative, through a symlink). A session belongs to the source that last wrote it (`sessions.source_path`). When a source read from its start writes to a session another source owns (a moved Codex rollout, a copied file), the session is dropped and rebuilt from the new source instead of getting its events twice; when a source read from its cursor meets a session that another source took over, it is read again from its start.
 
 Before each tool call (at most once a second), the server stats every source. A file that grew is read from its stored offset; a file that shrank or changed inode is reindexed from the start; a partial last line waits for the next call. No daemon or watcher runs.
 
-The tokenizer must split code text the way people search it: `parseByteRange` also indexes `parse`, `byte` and `range`, and `auth/session.ts` indexes `auth`, `session` and `ts`. Since the engine's tokenizer options are limited, ThreadHop writes this split text into the indexed column and keeps the original text for display.
+The tokenizer must split code text the way people search it: `parseByteRange` also indexes `parse`, `byte` and `range`, and `auth/session.ts` indexes `auth`, `session` and `ts`. Since the engine's tokenizer options are limited, ThreadHop writes this split text into the indexed column and keeps the original text for display. The `tool` column is the exception: it holds the tool name as one lowercase token without punctuation, so the parts of `exec_command` or `TodoWrite` match nothing on their own.
 
 ## Sources
 
-- **Claude Code**: `~/.claude/projects/**/*.jsonl`. Merge assistant lines by `message.id`. User lines with `toolUseResult` or `tool_result` blocks are tool results, not prompts. User lines Claude Code writes itself are not prompts either: an async subagent's `<task-notification>` (`origin.kind: "task-notification"`, `promptSource: "system"`, `turnOrigin: "task_notification"`). Skip `isSidechain` lines and subagent files. Only `user` and `assistant` records carry content; every other record type (`api-request*`, `call-started`, `cost-state`, `tools-used`, `mode`, `atis-latch`, `attachment`, `queue-operation` and the rest; Claude Code adds new ones often) is ignored without counting it as skipped, so only malformed lines count. `custom-title` titles the session; `ai-title` and `summary` do until a custom title appears. Logic to mirror: `threadhop_core/indexer.py` on `main` and `src/claude-transcript.ts` on `migration/typescript`.
-- **Codex**: `~/.codex/sessions/**/rollout-*.jsonl`. `response_item` records are the source of truth; `event_msg` duplicates are ignored. Reasoning comes from summaries only, never encrypted content.
-- **OpenCode**: every `opencode*.db` in `~/.local/share/opencode/` (or under `$XDG_DATA_HOME`; channel builds write `opencode-<channel>.db`), opened read-only. The layout is picked per database. Releases (through 1.19.6, and the `dev` npm channel) use the v1 tables `session`, `message` and `part` (`session_message` exists but stays empty): messages by `time_created, id`, parts by `id`; user `text` parts are the prompt (`synthetic`/`ignored` parts left out); assistant `text`, `reasoning` and `tool` parts become replies, thinking and tool calls with results; a completed tool with a nonzero `metadata.exit` (a failed shell command) is an error; compaction summaries are skipped. A database with `session_v2` uses the v2 layout: `session_message` by `seq`, with parts in `session_part` or inline. Sessions with a `parent_id` are subagents and skipped. Rows are updated in place, so a session whose `time_updated`, message or part rows moved is re-read. Because the database uses WAL, change detection also watches the `-wal` file. A database with neither layout is skipped as "schema unknown".
-- **Antigravity**: Google's agent IDE and `agy` CLI. `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/<id>/.system_generated/logs/transcript_full.jsonl` (`transcript.jsonl` when missing), ordered by `step_index`; title and workspace from `conversation_summaries.db`, read-only. A tool result is an error when its status is `ERROR`, it has an `error`, or (agy 1.6.x) a nonzero `exit_code`. The file can be rewritten, so the adapter checks the line at its cursor and re-reads the session when it changed. Subagent conversations, `antigravity-backup`, and the protobuf and encrypted stores are not read.
+- **Claude Code**: `~/.claude/projects/**/*.jsonl`. Merge assistant lines by `message.id`. User lines with `toolUseResult` or `tool_result` blocks are tool results, not prompts. User lines Claude Code writes itself are not prompts either: an async subagent's `<task-notification>` (`origin.kind: "task-notification"`, `promptSource: "system"`, `turnOrigin: "task_notification"`). Subagent files (`<session>/subagents/agent-<id>.jsonl` in 2.x, `agent-<id>.jsonl` beside the sessions in 1.x) are child sessions with ID `<id>` (the `agentId`) and parent `sessionId` or the directory name; `agent-<id>.meta.json` gives `agentType` and the spawning `toolUseId`, and a main file's `Agent`/`Task` result names the child in `toolUseResult.agentId`. `isSidechain` lines in a main file are skipped, because the same messages are in the subagent file (the real fixtures show them there only). Only `user` and `assistant` records carry content; every other record type (`api-request*`, `call-started`, `cost-state`, `tools-used`, `mode`, `atis-latch`, `attachment`, `queue-operation` and the rest; Claude Code adds new ones often) is ignored without counting it as skipped, so only malformed lines count. `custom-title` titles the session; `ai-title` and `summary` do until a custom title appears. Logic to mirror: `threadhop_core/indexer.py` on `main` and `src/claude-transcript.ts` on `migration/typescript`.
+- **Codex**: `~/.codex/sessions/**/rollout-*.jsonl`. `response_item` records are the source of truth; `event_msg` duplicates are ignored. Reasoning comes from summaries only, never encrypted content. A rollout whose `session_meta` has `parent_thread_id` or `source.subagent.thread_spawn` is a child session of that thread, labelled by `agent_role` or `agent_nickname`; a `spawn_agent` output `{"agent_id": …}` links the call. Internal rollouts (`source.internal`, guardian reviews, memory consolidation, other `source.subagent` variants) are not indexed.
+- **OpenCode**: every `opencode*.db` in `~/.local/share/opencode/` (or under `$XDG_DATA_HOME`; channel builds write `opencode-<channel>.db`), opened read-only. The layout is picked per database. Releases (through 1.19.6, and the `dev` npm channel) use the v1 tables `session`, `message` and `part` (`session_message` exists but stays empty): messages by `time_created, id`, parts by `id`; user `text` parts are the prompt (`synthetic`/`ignored` parts left out); assistant `text`, `reasoning` and `tool` parts become replies, thinking and tool calls with results; a completed tool with a nonzero `metadata.exit` (a failed shell command) is an error; compaction summaries are skipped. A database with `session_v2` uses the v2 layout: `session_message` by `seq`, with parts in `session_part` or inline. A session with a `parent_id` (both layouts) is a child session; a `task` part's `state.metadata.sessionId` links the call to it, labelled by the input's `subagent_type`. Rows are updated in place, so a session whose `time_updated`, message or part rows moved is re-read. Because the database uses WAL, change detection also watches the `-wal` file. A database with neither layout is skipped as "schema unknown".
+- **Antigravity**: Google's agent IDE and `agy` CLI. `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/<id>/.system_generated/logs/transcript_full.jsonl` (`transcript.jsonl` when missing), ordered by `step_index`; title and workspace from `conversation_summaries.db`, read-only. A tool result is an error when its status is `ERROR`, it has an `error`, or (agy 1.6.x) a nonzero `exit_code`. The file can be rewritten, so the adapter checks the line at its cursor and re-reads the session when it changed. A conversation whose summaries row has `parent_conversation_id` (or `nesting_depth` > 0) is a child session labelled by `agent_name`; without the database, a step-0 message from another conversation marks one. Its prompts are the `SYSTEM_MESSAGE` its parent sent and `SYSTEM` user inputs. A parent's result "Created the following subagent: {"conversationId": …}" links the `invoke_subagent` call. `antigravity-backup` and the protobuf and encrypted stores are not read.
 - **Cursor**: not in v1. Cursor became Grok Build in November 2026 and moved its history through four undocumented formats in six months. A later version may index its plaintext `agent-transcripts` JSONL mirrors, which hold prompts, replies and tool calls but no tool results or timestamps.
 
 `docs/research/2026-09-20-transcript-model-research.md` on `migration/typescript` holds the format research. Tests use small sanitized fixtures and temporary paths, never real history. `tests/fixtures/real/` holds history the real CLIs (Claude Code 2.1.358, Codex 0.180.0, OpenCode 1.19.6, agy 1.6.7) wrote against a scripted model, shrunk by its `make_fixtures.py`.
@@ -219,15 +238,18 @@ blood/src/model.blood        events, turns, sessions, addresses
 blood/src/index.blood        schema, ingest, freshness, queries
 blood/src/query.blood        read-side queries, writer lock (namespace threadhop.index)
 blood/src/tokens.blood       code-aware token splitting
+blood/src/adapters/adapter.blood interface: sessions, events, links per batch
 blood/src/adapters/claude.blood
 blood/src/adapters/codex.blood
 blood/src/adapters/opencode.blood
+blood/src/adapters/antigravity.blood
 blood/src/tools/common.blood argument types, address resolution
 blood/src/tools/find.blood
 blood/src/tools/outline.blood
 blood/src/tools/read.blood
 blood/src/render.blood       text output, budgets, cut markers
 blood/src/server.blood       MCP stdio wiring
+blood/src/ui/                desktop UI (session list, transcript, search; S shows subagents)
 blood/tests/fixtures/
 blood/tests/e2e.sh           JSON-RPC piped into the built binary
 blood/bench/
@@ -242,3 +264,4 @@ blood/bench/
 - [x] 5. Antigravity adapter with fixtures, once its storage research lands. (Parallel.)
 - [x] 6. Synthetic history: a generator that writes realistic on-disk history for Claude Code, Codex, OpenCode and Antigravity into a temporary home, at sizes from a few sessions to 300,000 events. End-to-end tests and the benchmark run against it, and a one-line command runs the same benchmark on a real Mac.
 - [x] 7. Cursor research: where it stores chats and whether an adapter is feasible. Deferred past v1; see Sources.
+- [x] 8. Subagents as linked child sessions, hidden by default (`include_subagents`); tool results left out of `find` unless `kind` asks for them; tool names indexed as one token.
