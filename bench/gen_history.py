@@ -5,7 +5,7 @@ Writes realistic history in the real on-disk shapes of Claude Code, Codex CLI,
 OpenCode (SQLite: release v1 tables, plus a v2 pre-release DB) and Antigravity into a fake
 HOME. Stdlib only.
 
-    python3 blood/bench/gen_history.py --home /tmp/th-home --events 300000 [--seed 1]
+    python3 bench/gen_history.py --home /tmp/th-home --events 300000 [--seed 1]
         [--harness claude,codex,opencode,antigravity] [--golden] [--end 2026-12-31T00:00:00Z]
 
 Every harness writer renders the same harness-neutral model:
@@ -2090,7 +2090,7 @@ def main(argv=None) -> int:
     os.makedirs(home, exist_ok=True)
     projects = [Project(n, random.Random(f"{args.seed}:project:{n}")) for n in DOMAINS]
     base, rem = divmod(args.events, len(harnesses))
-    manifest = {"generator": "blood/bench/gen_history.py", "version": 1, "seed": args.seed, "events": args.events,
+    manifest = {"generator": "bench/gen_history.py", "version": 1, "seed": args.seed, "events": args.events,
                 "end": args.end, "span_days": SPAN_DAYS, "golden": args.golden, "harnesses": {}}
     golden_by_h, extras = {}, {}
     for i, h in enumerate(harnesses):

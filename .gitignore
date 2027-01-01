@@ -1,9 +1,12 @@
-# Python
+# Blood build output
+.blood/
+target/
+*.exe
+*.o
+
+# Python bytecode from bench/ scripts
 __pycache__/
 *.py[cod]
-*$py.class
-.venv/
-venv/
 
 # IDE
 .idea/
@@ -17,8 +20,3 @@ Thumbs.db
 
 # Claude local config
 .claude/
-
-# Local-only docs/scripts
-AGENTS.md
-INSTALL-MACOS.md
-migration.py

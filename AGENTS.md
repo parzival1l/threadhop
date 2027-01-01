@@ -2,9 +2,9 @@
 
 Blood package for the read-only session-search MCP server. `SPEC.md` is the contract; tick its Build Plan step when done.
 
-- Toolchain: Blood 0.0.30 (`toolchain:` in `workspace.blood`, which holds the server package `.` and the desktop UI `src/ui`; keep `BLOOD_VERSION` in `.github/workflows/blood.yml` equal). Binary: `~/.blood/bin/blood` (add `~/.blood/bin` to `PATH`); it runs the pinned toolchain from `~/.blood/toolchains/`. On macOS arm64, 0.0.30 needs Apple Clang 17+ (Xcode 16.3+).
+- Toolchain: Blood 0.0.30 (`toolchain:` in `workspace.blood`, which holds the server package `.` and the desktop UI `src/ui`; keep `BLOOD_VERSION` in `.github/workflows/ci.yml` equal). Binary: `~/.blood/bin/blood` (add `~/.blood/bin` to `PATH`); it runs the pinned toolchain from `~/.blood/toolchains/`. On macOS arm64, 0.0.30 needs Apple Clang 17+ (Xcode 16.3+).
 - The package tracks the latest Blood release. Upgrade: install with `install.sh --version X.Y.Z`, then `BLOOD_TOOLCHAIN=X.Y.Z blood pkg update` and `BLOOD_TOOLCHAIN=X.Y.Z blood rewrite --to X.Y.Z` (preview, then `--apply`); `BLOOD_TOOLCHAIN=local` means the default toolchain, which may be the old one, then fix what `blood check`/`test`/`lint` report. CI's `blood-latest` job (non-blocking, daily) warns when a newer release breaks the package.
-- Run every command from `blood/`: tests read fixtures by relative path (`tests/fixtures/...`).
+- Run every command from the repo root: tests read fixtures by relative path (`tests/fixtures/...`).
 - `blood check` type-checks; `blood test` runs all tests (`-k NAME` to filter, `--show-output` for `dbg`); `blood lint` at the end.
 - `blood pkg lock` after changing `deps`.
 - Server binary: `blood build threadhop.server.main --release -o <out>`. End-to-end check: `tests/e2e.sh [<binary>]` (builds one when omitted; needs `jq`).

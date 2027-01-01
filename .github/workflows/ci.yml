@@ -1,20 +1,19 @@
-name: Blood
+name: CI
 
-# Checks the Blood MCP server in blood/: type check, unit tests, release
-# build, the JSON-RPC end-to-end script, and the golden end-to-end test
-# over synthetic history for all four harnesses. See blood/AGENTS.md.
+# Checks the Blood MCP server: type check, unit tests, release build, the
+# JSON-RPC end-to-end script, and the golden end-to-end test over synthetic
+# history for all four harnesses. See AGENTS.md.
 #
 # `blood` runs on the pinned toolchain (BLOOD_VERSION, matching
-# blood/workspace.blood) and is the required job. `blood-latest` runs the
+# workspace.blood) and is the required job. `blood-latest` runs the
 # same checks on the newest Blood release, after relocking deps and
 # applying `blood rewrite` to it; it is continue-on-error, so a new Blood
 # release that breaks the package warns without blocking.
 
 on:
   push:
-    branches: [migration/blood]
+    branches: [main]
   pull_request:
-    paths: ["blood/**", ".github/workflows/blood.yml"]
   workflow_dispatch:
   schedule:
     - cron: "17 6 * * *"
@@ -30,9 +29,6 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: blood
     steps:
       - uses: actions/checkout@v4
 
@@ -75,9 +71,6 @@ jobs:
     timeout-minutes: 30
     env:
       BLOOD_TOOLCHAIN: local
-    defaults:
-      run:
-        working-directory: blood
     steps:
       - uses: actions/checkout@v4
 

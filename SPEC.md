@@ -16,7 +16,7 @@ In scope for v1:
 
 Out of scope: handoffs (a skill can build those on top of `read`), bookmarks, tags, any write tool, vector search, active-process detection with `ps`/`lsof`, the TUI.
 
-"Read-only" means the server never writes transcripts, harness databases or the Python app's `~/.config/threadhop/sessions.db`. It does write its own rebuildable cache at `$XDG_CACHE_HOME/threadhop/index.db` (default `~/.cache/threadhop/index.db`) and a `writer.lock` file beside it. Harness roots derive from `$HOME`, so tests and benchmarks point `HOME` at synthetic history.
+"Read-only" means the server never writes transcripts, harness databases or the Python app's `~/.config/threadhop/sessions.db` (branch `v1-python`). It does write its own rebuildable cache at `$XDG_CACHE_HOME/threadhop/index.db` (default `~/.cache/threadhop/index.db`) and a `writer.lock` file beside it. Harness roots derive from `$HOME`, so tests and benchmarks point `HOME` at synthetic history.
 
 ## Model
 
@@ -195,7 +195,7 @@ The tokenizer must split code text the way people search it: `parseByteRange` al
 
 ## Sources
 
-- **Claude Code**: `~/.claude/projects/**/*.jsonl`. Merge assistant lines by `message.id`. User lines with `toolUseResult` or `tool_result` blocks are tool results, not prompts. User lines Claude Code writes itself are not prompts either: an async subagent's `<task-notification>` (`origin.kind: "task-notification"`, `promptSource: "system"`, `turnOrigin: "task_notification"`). Subagent files (`<session>/subagents/agent-<id>.jsonl` in 2.x, `agent-<id>.jsonl` beside the sessions in 1.x) are child sessions with ID `<id>` (the `agentId`) and parent `sessionId` or the directory name; `agent-<id>.meta.json` gives `agentType` and the spawning `toolUseId`, and a main file's `Agent`/`Task` result names the child in `toolUseResult.agentId`. `isSidechain` lines in a main file are skipped, because the same messages are in the subagent file (the real fixtures show them there only). Only `user` and `assistant` records carry content; every other record type (`api-request*`, `call-started`, `cost-state`, `tools-used`, `mode`, `atis-latch`, `attachment`, `queue-operation` and the rest; Claude Code adds new ones often) is ignored without counting it as skipped, so only malformed lines count. `custom-title` titles the session; `ai-title` and `summary` do until a custom title appears. Logic to mirror: `threadhop_core/indexer.py` on `main` and `src/claude-transcript.ts` on `migration/typescript`.
+- **Claude Code**: `~/.claude/projects/**/*.jsonl`. Merge assistant lines by `message.id`. User lines with `toolUseResult` or `tool_result` blocks are tool results, not prompts. User lines Claude Code writes itself are not prompts either: an async subagent's `<task-notification>` (`origin.kind: "task-notification"`, `promptSource: "system"`, `turnOrigin: "task_notification"`). Subagent files (`<session>/subagents/agent-<id>.jsonl` in 2.x, `agent-<id>.jsonl` beside the sessions in 1.x) are child sessions with ID `<id>` (the `agentId`) and parent `sessionId` or the directory name; `agent-<id>.meta.json` gives `agentType` and the spawning `toolUseId`, and a main file's `Agent`/`Task` result names the child in `toolUseResult.agentId`. `isSidechain` lines in a main file are skipped, because the same messages are in the subagent file (the real fixtures show them there only). Only `user` and `assistant` records carry content; every other record type (`api-request*`, `call-started`, `cost-state`, `tools-used`, `mode`, `atis-latch`, `attachment`, `queue-operation` and the rest; Claude Code adds new ones often) is ignored without counting it as skipped, so only malformed lines count. `custom-title` titles the session; `ai-title` and `summary` do until a custom title appears. Logic to mirror: `threadhop_core/indexer.py` on `v1-python` and `src/claude-transcript.ts` on `migration/typescript`.
 - **Codex**: `~/.codex/sessions/**/rollout-*.jsonl`. `response_item` records are the source of truth; `event_msg` duplicates are ignored. Reasoning comes from summaries only, never encrypted content. A rollout whose `session_meta` has `parent_thread_id` or `source.subagent.thread_spawn` is a child session of that thread, labelled by `agent_role` or `agent_nickname`; a `spawn_agent` output `{"agent_id": …}` links the call. Internal rollouts (`source.internal`, guardian reviews, memory consolidation, other `source.subagent` variants) are not indexed.
 - **OpenCode**: every `opencode*.db` in `~/.local/share/opencode/` (or under `$XDG_DATA_HOME`; channel builds write `opencode-<channel>.db`), opened read-only. The layout is picked per database. Releases (through 1.19.6, and the `dev` npm channel) use the v1 tables `session`, `message` and `part` (`session_message` exists but stays empty): messages by `time_created, id`, parts by `id`; user `text` parts are the prompt (`synthetic`/`ignored` parts left out); assistant `text`, `reasoning` and `tool` parts become replies, thinking and tool calls with results; a completed tool with a nonzero `metadata.exit` (a failed shell command) is an error; compaction summaries are skipped. A database with `session_v2` uses the v2 layout: `session_message` by `seq`, with parts in `session_part` or inline. A session with a `parent_id` (both layouts) is a child session; a `task` part's `state.metadata.sessionId` links the call to it, labelled by the input's `subagent_type`. Rows are updated in place, so a session whose `time_updated`, message or part rows moved is re-read. Because the database uses WAL, change detection also watches the `-wal` file. A database with neither layout is skipped as "schema unknown".
 - **Antigravity**: Google's agent IDE and `agy` CLI. `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/<id>/.system_generated/logs/transcript_full.jsonl` (`transcript.jsonl` when missing), ordered by `step_index`; title and workspace from `conversation_summaries.db`, read-only. A tool result is an error when its status is `ERROR`, it has an `error`, or (agy 1.6.x) a nonzero `exit_code`. The file can be rewritten, so the adapter checks the line at its cursor and re-reads the session when it changed. A conversation whose summaries row has `parent_conversation_id` (or `nesting_depth` > 0) is a child session labelled by `agent_name`; without the database, a step-0 message from another conversation marks one. Its prompts are the `SYSTEM_MESSAGE` its parent sent and `SYSTEM` user inputs. A parent's result "Created the following subagent: {"conversationId": …}" links the `invoke_subagent` call. `antigravity-backup` and the protobuf and encrypted stores are not read.
@@ -234,29 +234,29 @@ If `find` misses its targets because of the engine's FTS5 limits, replace `event
 
 ## Code layout
 
-The Blood package lives in `blood/` on branch `migration/blood`. The Python app on `main` stays as it is. Blood is pinned to 0.0.30 and follows the latest Blood release.
+The Blood workspace is the repository root on `main`. The original Python app lives on branch `v1-python`. Blood is pinned to 0.0.30 and follows the latest Blood release.
 
 ```text
-blood/package.blood
-blood/src/model.blood        events, turns, sessions, addresses
-blood/src/index.blood        schema, ingest, freshness, queries
-blood/src/query.blood        read-side queries, writer lock (namespace threadhop.index)
-blood/src/tokens.blood       code-aware token splitting
-blood/src/adapters/adapter.blood interface: sessions, events, links per batch
-blood/src/adapters/claude.blood
-blood/src/adapters/codex.blood
-blood/src/adapters/opencode.blood
-blood/src/adapters/antigravity.blood
-blood/src/tools/common.blood argument types, address resolution
-blood/src/tools/find.blood
-blood/src/tools/outline.blood
-blood/src/tools/read.blood
-blood/src/render.blood       text output, budgets, cut markers
-blood/src/server.blood       MCP stdio wiring
-blood/src/ui/                desktop UI (session list, transcript, search; S shows subagents)
-blood/tests/fixtures/
-blood/tests/e2e.sh           JSON-RPC piped into the built binary
-blood/bench/
+package.blood
+src/model.blood              events, turns, sessions, addresses
+src/index.blood              schema, ingest, freshness, queries
+src/query.blood              read-side queries, writer lock (namespace threadhop.index)
+src/tokens.blood             code-aware token splitting
+src/adapters/adapter.blood   interface: sessions, events, links per batch
+src/adapters/claude.blood
+src/adapters/codex.blood
+src/adapters/opencode.blood
+src/adapters/antigravity.blood
+src/tools/common.blood       argument types, address resolution
+src/tools/find.blood
+src/tools/outline.blood
+src/tools/read.blood
+src/render.blood             text output, budgets, cut markers
+src/server.blood             MCP stdio wiring
+src/ui/                      desktop UI (session list, transcript, search; S shows subagents)
+tests/fixtures/
+tests/e2e.sh                 JSON-RPC piped into the built binary
+bench/
 ```
 
 ## Build plan

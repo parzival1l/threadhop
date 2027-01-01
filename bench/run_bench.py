@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """ThreadHop benchmark: times the server against the SPEC performance targets.
 
-    python3 blood/bench/run_bench.py --home ~                 # your real history (read-only)
-    python3 blood/bench/run_bench.py --synthetic 300000       # generate into a temp HOME first
-    python3 blood/bench/run_bench.py --home /tmp/th-home      # a HOME written by gen_history.py
+    python3 bench/run_bench.py --home ~                 # your real history (read-only)
+    python3 bench/run_bench.py --synthetic 300000       # generate into a temp HOME first
+    python3 bench/run_bench.py --home /tmp/th-home      # a HOME written by gen_history.py
 
-It starts the server binary (blood/target/threadhop, or --bin / THREADHOP_BIN) with HOME
+It starts the server binary (target/threadhop, or --bin / THREADHOP_BIN) with HOME
 pointed at the history and XDG_CACHE_HOME at a fresh temporary directory, so the index is
 built from scratch and a real ~/.cache/threadhop is never touched. The server writes only
 that cache; this script only reads it (to count sources and sample search terms) and
@@ -137,14 +137,14 @@ def main():
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--home", help="HOME whose history to benchmark (~ for yours)")
     g.add_argument("--synthetic", type=int, metavar="EVENTS", help="generate this many synthetic events into a temp HOME first")
-    ap.add_argument("--bin", default=os.environ.get("THREADHOP_BIN", DEFAULT_BIN), help="server binary (default blood/target/threadhop)")
+    ap.add_argument("--bin", default=os.environ.get("THREADHOP_BIN", DEFAULT_BIN), help="server binary (default target/threadhop)")
     ap.add_argument("--cache", help="cache directory to use as XDG_CACHE_HOME (default: a fresh temp dir, deleted afterwards)")
     ap.add_argument("--queries", type=int, default=50, help="queries per measurement (default 50)")
     ap.add_argument("--keep", action="store_true", help="keep the temp cache (and synthetic HOME)")
     args = ap.parse_args()
     binary = os.path.abspath(args.bin)
     if not os.access(binary, os.X_OK):
-        sys.exit(f"server binary not found at {binary}. Build it from blood/ with:\n"
+        sys.exit(f"server binary not found at {binary}. Build it from the repo root with:\n"
                  f"  blood build threadhop.server.main --release -o target/threadhop\nor pass --bin / THREADHOP_BIN")
 
     temps = []

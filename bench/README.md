@@ -5,8 +5,8 @@
 ## Generate
 
 ```bash
-python3 blood/bench/gen_history.py --home /tmp/th-home --events 300000 --golden
-python3 blood/bench/check_gen.py --home /tmp/th-home --golden-ref blood/bench/golden.json
+python3 bench/gen_history.py --home /tmp/th-home --events 300000 --golden
+python3 bench/check_gen.py --home /tmp/th-home --golden-ref bench/golden.json
 ```
 
 - `--events N`: main-agent events (prompt, thinking, reply, tool_call, tool_result), split evenly across `--harness` (default `claude,codex,opencode,antigravity`). Subagent sessions and decoys (sidechains, injected context, backups, `transcript.jsonl`, chunks) are written on top.
@@ -19,7 +19,7 @@ Layout written: `~/.claude/projects/<slug>/<uuid>.jsonl` (with `subagents/` and 
 
 ## Golden facts
 
-`--golden` adds two fixed sessions per harness and writes `<home>/golden.json`. The content, IDs and positions do not depend on `--seed` or `--events`, so `blood/bench/golden.json` (generated with the default `--end`) is the committed reference that end-to-end tests assert against. Golden sessions count toward `--events`.
+`--golden` adds two fixed sessions per harness and writes `<home>/golden.json`. The content, IDs and positions do not depend on `--seed` or `--events`, so `bench/golden.json` (generated with the default `--end`) is the committed reference that end-to-end tests assert against. Golden sessions count toward `--events`.
 
 | Key | Meaning |
 | --- | --- |
@@ -44,7 +44,7 @@ Generates a small golden HOME (2,000 events by default, `--events N` for more) a
 
 ## Benchmark
 
-`run_bench.py` starts the server binary (`blood/target/threadhop`, or `--bin` / `THREADHOP_BIN`) over MCP stdio and measures what SPEC's performance targets name:
+`run_bench.py` starts the server binary (`target/threadhop`, or `--bin` / `THREADHOP_BIN`) over MCP stdio and measures what SPEC's performance targets name:
 
 | Row | How |
 | --- | --- |
@@ -61,8 +61,8 @@ The OK/MISS column compares the p50 with the target; p95 is in the notes. Every 
 ```bash
 curl -fsSL https://blood-lang.org/install.sh | sh     # Blood fetches the pinned 0.0.30 on first build
 export PATH="$HOME/.blood/bin:$PATH"
-cd blood && blood build threadhop.server.main --release -o target/threadhop && cd ..
-python3 blood/bench/run_bench.py --home ~
+blood build threadhop.server.main --release -o target/threadhop
+python3 bench/run_bench.py --home ~
 ```
 
 On Apple Silicon, Blood 0.0.30 needs Apple Clang 17 or newer (Xcode 16.3+ or its Command Line Tools; check with `clang --version`), or upstream Clang 18+ via `BLOOD_CC`. To install the pinned version explicitly instead of the latest, pass `sh -s -- --version 0.0.30`.
@@ -72,8 +72,8 @@ Your history is only read. The server builds its index in a fresh temporary cach
 ### Synthetic
 
 ```bash
-python3 blood/bench/run_bench.py --synthetic 300000      # generate into a temp HOME, benchmark, delete both
-python3 blood/bench/run_bench.py --home /tmp/th-home     # a HOME already written by gen_history.py
+python3 bench/run_bench.py --synthetic 300000      # generate into a temp HOME, benchmark, delete both
+python3 bench/run_bench.py --home /tmp/th-home     # a HOME already written by gen_history.py
 ```
 
 With a HOME other than your own, the server also gets `XDG_DATA_HOME=<home>/.local/share`, so OpenCode is read from inside it.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validates what gen_history.py wrote, by reading it back with small reference readers.
 
-    python3 blood/bench/check_gen.py --home DIR [--golden-ref blood/bench/golden.json]
+    python3 bench/check_gen.py --home DIR [--golden-ref bench/golden.json]
 
 Checks, per harness present in <home>/manifest.json:
   - every JSONL line parses; Antigravity chunk files concatenate to their transcript

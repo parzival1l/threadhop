@@ -1,5 +1,0 @@
-.blood/
-*.exe
-*.o
-!AGENTS.md
-target/

@@ -3,7 +3,7 @@
 
     python3 bench/golden_e2e.py [--bin BINARY] [--events N] [--keep]
 
-Run from blood/ (or anywhere: paths are relative to this file). Generates a small history
+Run from the repo root (or anywhere: paths are relative to this file). Generates a small history
 for all four harnesses with `gen_history.py --golden` into a temporary HOME, starts the
 server binary with HOME, XDG_CACHE_HOME and XDG_DATA_HOME pointed inside that directory,
 and asserts each golden fact with `tools/call`:

@@ -7,7 +7,7 @@
 # Usage: src/ui/macos/make_app.sh [-o OUT_DIR] [--bin PATH] [--icon PNG] [--sign IDENTITY]
 #                                 [--bundle-id ID] [--open]
 #
-#   -o OUT_DIR        where ThreadHop.app goes (default: <blood>/target)
+#   -o OUT_DIR        where ThreadHop.app goes (default: <repo>/target)
 #   --bin PATH        wrap this already-built binary instead of building one
 #   --icon PNG        a square PNG (1024x1024 is best) to turn into the app icon
 #   --sign IDENTITY   codesign identity (default "-": ad-hoc; "none" skips signing)
@@ -23,7 +23,7 @@ note() { printf '==> %s\n' "$*"; }
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 blood_dir=$(CDPATH= cd -- "$script_dir/../../.." && pwd)
-[ -f "$blood_dir/workspace.blood" ] || die "cannot find the blood/ directory (looked in $blood_dir)"
+[ -f "$blood_dir/workspace.blood" ] || die "cannot find the repo root (looked in $blood_dir)"
 
 out_dir="$blood_dir/target"
 bin=""
@@ -53,7 +53,7 @@ version=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' "$blood
 if [ -z "$bin" ]; then
     blood_cmd=$(command -v blood 2>/dev/null || true)
     [ -n "$blood_cmd" ] || { [ -x "$HOME/.blood/bin/blood" ] && blood_cmd="$HOME/.blood/bin/blood"; }
-    [ -n "$blood_cmd" ] || die "blood not found: install it (see blood/AGENTS.md) or pass --bin"
+    [ -n "$blood_cmd" ] || die "blood not found: install it (see AGENTS.md) or pass --bin"
     mkdir -p "$blood_dir/target"
     bin="$blood_dir/target/threadhop-ui"
     note "building threadhop.ui.main (release) -> $bin"

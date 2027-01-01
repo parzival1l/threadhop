@@ -4,7 +4,7 @@
 #
 #   tests/e2e.sh [BINARY]
 #
-# Without BINARY it builds one with `blood build threadhop.server.main`. Run from blood/.
+# Without BINARY it builds one with `blood build threadhop.server.main`. Run from the repo root.
 # Needs bash, jq and mkfifo. Never touches the real ~/.claude or ~/.cache.
 set -euo pipefail
 
