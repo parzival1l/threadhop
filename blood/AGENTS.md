@@ -2,7 +2,7 @@
 
 Blood package for the read-only session-search MCP server. `SPEC.md` is the contract; tick its Build Plan step when done.
 
-- Toolchain: Blood 0.0.30 (`toolchain:` in `package.blood`; keep `BLOOD_VERSION` in `.github/workflows/blood.yml` equal). Binary: `~/.blood/bin/blood` (add `~/.blood/bin` to `PATH`); it runs the pinned toolchain from `~/.blood/toolchains/`. On macOS arm64, 0.0.30 needs Apple Clang 17+ (Xcode 16.3+).
+- Toolchain: Blood 0.0.30 (`toolchain:` in `workspace.blood`, which holds the server package `.` and the desktop UI `src/ui`; keep `BLOOD_VERSION` in `.github/workflows/blood.yml` equal). Binary: `~/.blood/bin/blood` (add `~/.blood/bin` to `PATH`); it runs the pinned toolchain from `~/.blood/toolchains/`. On macOS arm64, 0.0.30 needs Apple Clang 17+ (Xcode 16.3+).
 - The package tracks the latest Blood release. Upgrade: install with `install.sh --version X.Y.Z`, then `BLOOD_TOOLCHAIN=local blood pkg update` and `BLOOD_TOOLCHAIN=local blood rewrite --to X.Y.Z` (preview, then `--apply`) using the new toolchain, then fix what `blood check`/`test`/`lint` report. CI's `blood-latest` job (non-blocking, daily) warns when a newer release breaks the package.
 - Run every command from `blood/`: tests read fixtures by relative path (`tests/fixtures/...`).
 - `blood check` type-checks; `blood test` runs all tests (`-k NAME` to filter, `--show-output` for `dbg`); `blood lint` at the end.
@@ -18,3 +18,10 @@ Blood package for the read-only session-search MCP server. `SPEC.md` is the cont
 - End-to-end tests assert against `bench/golden.json` (fixed IDs, terms and positions; independent of `--seed`/`--events`). If you change golden content, regenerate it with the default `--end` and commit it.
 - When an adapter's reading of a format differs from `check_gen.py`'s reference reader, fix whichever one disagrees with the format research, and keep the two in step.
 - Benchmark: `python3 bench/run_bench.py --synthetic 300000` (or `--home DIR`); it uses `target/threadhop` and a temp cache dir. See `bench/README.md`.
+
+## Desktop UI (`src/ui`, package `threadhop.ui`)
+
+- Its own workspace member so the server binary links no GPU, window or font libraries. Read-only like the server: it writes only the cache, taking `writer.lock` for one refresh at a time.
+- `model.blood` is the pure view model (`State`, `update`'s `Req` queue); `store.blood` runs the requests with the `threadhop.index` / `threadhop.tools.find` helpers; `app.blood` draws; `main.blood` runs the `ui.app.Runner` loop. Tests: `model_tests` (view model), `store_tests` (fixtures), `app_tests` (keys and clicks through headless `ui.FakeShell`).
+- Build: `blood build threadhop.ui.main --release -o target/threadhop-ui`. Linux needs clang 19+, a Vulkan driver, wgpu-native v29 in `/usr/local/{include/webgpu,lib}` and the Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig dev packages (see Blood's `pkg/ui/README.md`); macOS needs Xcode Command Line Tools 16.3+ and builds natively only.
+- Screenshots without a display (Linux, offscreen wgpu; lavapipe works): `HOME=/tmp/th-home target/threadhop-ui [ADDRESS] [--search Q] [--kinds a,b] --headless-render out.png --frames 6`.

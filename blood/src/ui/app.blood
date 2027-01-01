@@ -1,0 +1,575 @@
+namespace threadhop.ui
+
+// Messages, `update` and `draw` for the desktop browser. Three columns (sessions, the
+// selected session's turn outline, the selected turn's events), a search bar on top whose
+// results open over the columns, and a status bar. Lists draw only the rows around the
+// selection, so a long history costs what fits on screen.
+
+pub enum Msg {
+    Move(i64)
+    First
+    Last
+    Tab(bool)
+    Side(bool)
+    Activate
+    Toggle
+    Copy
+    /// Copy a given address (a click on an address label).
+    CopyText(str)
+    Escape
+    SelectSession(u64)
+    SelectTurn(u64)
+    SelectEvent(u64)
+    SelectHit(u64)
+    OpenHit(u64)
+    SetFilter(str)
+    SetQuery(str)
+    SetTool(str)
+    ToggleKind(u64)
+    AllKinds
+    FocusSearch
+    FocusFilter
+    FocusTool
+    /// Leave a text field for the pane it filters.
+    FieldDone(Pane)
+    RunSearch
+    Refresh
+    /// The periodic refresh: the same, without a status line.
+    AutoRefresh
+    Quit
+}
+
+// Node paths: `update` moves keyboard focus to the text fields by these.
+pub fn search_id() -> ui.Id { ui.key("root").child("top").child("search") }
+pub fn filter_id() -> ui.Id { ui.key("root").child("body").child("main").child("sessions").child("head").child("filter") }
+pub fn tool_id() -> ui.Id { ui.key("root").child("body").child("main").child("events").child("head").child("tool") }
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Move(d) => s.move_by(d),
+        .First => s.move_end(false),
+        .Last => s.move_end(true),
+        .Tab(back) => s.focus_next(back),
+        .Side(right) => s.focus_side(right),
+        .Activate => match s.focus {
+            .Sessions => s.focus = .Turns,
+            .Turns => s.focus = .Events,
+            .Events => s.toggle_expand(),
+            .Results => s.open_hit(),
+        },
+        .Toggle => if s.focus == .Events { s.toggle_expand() },
+        .Copy => s.copy_address(),
+        .CopyText(t) => s.pending.push(.Copy { text: t }),
+        .Escape => s.close_results(),
+        .SelectSession(i) => { s.focus = .Sessions; s.select_session(i) }
+        .SelectTurn(i) => { s.focus = .Turns; s.select_turn(i) }
+        .SelectEvent(i) => {
+            if s.focus == .Events && s.sel_event == i { s.toggle_expand() }
+            s.focus = .Events
+            s.select_event(i)
+        }
+        .SelectHit(i) => { s.focus = .Results; s.select_hit(i) }
+        .OpenHit(i) => { s.select_hit(i); s.open_hit(); cmds.focus(ui.Id.none()) }
+        .SetFilter(f) => { s.focus = .Sessions; s.set_filter(f) }
+        .SetQuery(q) => s.query = q,
+        .SetTool(t) => { s.focus = .Events; s.set_tool(t) }
+        .ToggleKind(i) => { s.focus = .Events; s.toggle_kind(i) }
+        .AllKinds => { s.focus = .Events; s.all_kinds() }
+        .FocusSearch => cmds.focus(search_id()),
+        .FocusFilter => { s.focus = .Sessions; cmds.focus(filter_id()) }
+        .FocusTool => { s.focus = .Events; cmds.focus(tool_id()) }
+        .FieldDone(p) => { s.focus_pane(p); cmds.focus(ui.Id.none()) }
+        .RunSearch => { s.run_search(); cmds.focus(ui.Id.none()) }
+        .Refresh => { s.status = "Refreshing…"; s.pending.push(.Refresh) }
+        .AutoRefresh => s.pending.push(.Refresh),
+        .Quit => cmds.quit(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+const TOP_H: f32 = 48.0
+const STATUS_H: f32 = 26.0
+const HEAD_H: f32 = 44.0
+const SESSION_ROW_H: f32 = 50.0
+const TURN_ROW_H: f32 = 46.0
+const HIT_ROW_H: f32 = 46.0
+/// Monospace event text: size and the advance used to hard-wrap it.
+const MONO_PT: f32 = 12.0
+const MONO_ADV: f32 = 7.4
+const MONO_LINE: f32 = 16.0
+/// Lines of an event's text shown before it is expanded.
+const PREVIEW_LINES: u64 = 8
+const EXPANDED_LINES: u64 = 400
+
+const CHIP_NAMES: [str; 5] = ["prompt", "reply", "thinking", "call", "result"]
+
+fn ink(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+
+pub fn harness_color(h: str) -> ui.Color {
+    if h == "claude" { return ink(217, 119, 87) }
+    if h == "codex" { return ink(52, 199, 150) }
+    if h == "opencode" { return ink(96, 165, 250) }
+    if h == "antigravity" { return ink(183, 148, 246) }
+    ink(160, 160, 160)
+}
+
+fn red() -> ui.Color { ink(248, 92, 92) }
+fn green() -> ui.Color { ink(92, 214, 132) }
+
+/// How many characters of the UI font fit in `w` points (a conservative average).
+fn chars_in(w: f32) -> u64 {
+    let n = (w / 7.2).to_i64()
+    if n < 8 { 8 } else { n.to_u64() }
+}
+
+/// `s` hard-wrapped at `cols` bytes per line (on character boundaries), at most `max` lines.
+/// Returns the text and how many lines it holds; `more` is true when lines were dropped.
+pub fn wrap_text(s: str, cols: u64, max: u64) -> (str, u64, bool) {
+    let out: str = ""
+    let lines: u64 = 0
+    for raw in s.lines() {
+        let line = raw.replace("\t", "    ")
+        let at: u64 = 0
+        loop {
+            if lines == max { return (out, lines, true) }
+            let end = if line.len() - at <= cols { line.len() } else { break_at(line, at, cols) }
+            let end2 = if end <= at { line.len() } else { end }
+            if lines > 0 { out.push("\n") }
+            out.push(line[at..end2])
+            lines += 1
+            at = end2
+            if at >= line.len() { break }
+        }
+    }
+    (out, lines, false)
+}
+
+/// Where a line that starts at `at` and runs past `cols` bytes breaks: after the last space
+/// in the second half of the width, else at the width (on a character boundary).
+fn break_at(line: str, at: u64, cols: u64) -> u64 {
+    let hard = line.floor_char_boundary(at + cols)
+    let i = hard
+    while i > at + cols / 2 {
+        if line.byte(i - 1) == ' ' { return i }
+        i -= 1
+    }
+    hard
+}
+
+/// The text an event card shows and its line count.
+pub fn card_text(e: EventRow, expanded: bool, cols: u64) -> (str, u64, bool) {
+    let max = if expanded { EXPANDED_LINES } else { PREVIEW_LINES }
+    if e.kind == .ToolCall {
+        if !expanded { return wrap_text(threadhop.model.first_line(e.text), cols, 2) }
+        return wrap_text(e.text, cols, max)
+    }
+    if e.kind == .ToolResult && !expanded { return wrap_text(threadhop.tools.first_text_line(e.text), cols, 1) }
+    wrap_text(e.text, cols, max)
+}
+
+/// The card's height in points, as drawn.
+pub fn card_height(lines: u64, more: bool) -> f32 {
+    let extra: u64 = if more { 1 } else { 0 }
+    22.0 + 18.0 + (lines + extra).to_f32() * MONO_LINE
+}
+
+/// The first event card to draw so the selected one sits in the upper half of `room` points.
+pub fn events_top(heights: [f32], sel: u64, room: f32) -> u64 {
+    if heights.is_empty() { return 0 }
+    let acc: f32 = 0.0
+    for i in 0..sel + 1 { acc += heights[i] + 8.0 }
+    if acc <= room { return 0 }
+    let top = sel
+    let used = heights[sel]
+    while top > 0 && used + heights[top - 1] + 8.0 <= room * 0.45 {
+        top -= 1
+        used += heights[top] + 8.0
+    }
+    top
+}
+
+fn rows_in(h: f32, row: f32) -> u64 {
+    let n = (h / row).to_i64()
+    if n < 1 { 1 } else { n.to_u64() }
+}
+
+/// The dark theme with a blue accent: red is kept for failed tool results.
+pub fn theme() -> ui.Theme {
+    let t = ui.Theme.dark()
+    ui.Theme { accent: ink(110, 168, 254), ..t }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = theme()
+    let vp = v.vp()
+    let none = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(.Char { ch: 'j' }, none, .Move(1))
+    v.key(.Char { ch: 'k' }, none, .Move(-1))
+    v.key(.Down, none, .Move(1))
+    v.key(.Up, none, .Move(-1))
+    v.key(.PageDown, none, .Move(10))
+    v.key(.PageUp, none, .Move(-10))
+    v.key(.Home, none, .First)
+    v.key(.End, none, .Last)
+    v.key(.Char { ch: 'g' }, none, .First)
+    v.key(.Char { ch: 'G' }, shift, .Last)
+    v.key(.Char { ch: 'G' }, none, .Last)
+    v.key(.Tab, none, .Tab(false))
+    v.key(.Tab, shift, .Tab(true))
+    v.key(.Char { ch: 'h' }, none, .Side(false))
+    v.key(.Char { ch: 'l' }, none, .Side(true))
+    v.key(.Left, none, .Side(false))
+    v.key(.Right, none, .Side(true))
+    v.key(.Enter, none, .Activate)
+    v.key(.Space, none, .Toggle)
+    v.key(.Char { ch: 'y' }, none, .Copy)
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Copy)
+    v.key(.Char { ch: '/' }, none, .FocusSearch)
+    v.key(.Char { ch: 'f' }, none, .FocusFilter)
+    v.key(.Char { ch: 't' }, none, .FocusTool)
+    v.key(.Char { ch: '0' }, none, .AllKinds)
+    v.key(.Char { ch: '1' }, none, .ToggleKind(0))
+    v.key(.Char { ch: '2' }, none, .ToggleKind(1))
+    v.key(.Char { ch: '3' }, none, .ToggleKind(2))
+    v.key(.Char { ch: '4' }, none, .ToggleKind(3))
+    v.key(.Char { ch: '5' }, none, .ToggleKind(4))
+    v.key(.Char { ch: 'r' }, none, .Refresh)
+    v.key(.Escape, none, .Escape)
+    v.key(.Char { ch: 'q' }, none, .Quit)
+    v.key(.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        draw_top(s, mut v, t, vp.w)
+        v.stack("body", ui.Box { h: .Fill }) { mut v =>
+            v.row("main", ui.Box { h: .Fill, gap: 1.0, style: v.style(ui.Style { bg: .Some(t.border) }) }) { mut v =>
+                let body_h = vp.h - TOP_H - STATUS_H - HEAD_H
+                let sw = std.num.max(260.0, vp.w * 0.27)
+                let tw = std.num.max(300.0, vp.w * 0.31)
+                draw_sessions(s, mut v, t, sw, body_h)
+                draw_turns(s, mut v, t, tw, body_h)
+                draw_events(s, mut v, t, vp.w - sw - tw - 2.0, body_h)
+            }
+            if s.results_open { draw_results(s, mut v, t, vp.w, vp.h - TOP_H - STATUS_H) }
+        }
+        draw_status(s, mut v, t)
+    }
+}
+
+fn pane_style(mut v: ui.View<Msg>, t: ui.Theme) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
+}
+
+fn head_style(mut v: ui.View<Msg>, t: ui.Theme) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.03)), pad: ui.Insets.xy(12.0, 6.0) })
+}
+
+priv fn row_style(mut v: ui.View<Msg>, t: ui.Theme, selected: bool, focused: bool) -> ui.StyleId {
+    let bg = if selected && focused { ui.Color.over_srgb(t.bg, t.accent, 0.30) } else if selected { ui.Color.over_srgb(t.bg, t.text, 0.09) } else { t.bg }
+    v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(if selected { bg } else { ui.Color.over_srgb(t.bg, t.text, 0.05) })
+        pressed_bg: .Some(bg)
+        pad: ui.Insets.xy(12.0, 5.0)
+        clip_children: true
+    })
+}
+
+fn text_style(mut v: ui.View<Msg>, c: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(c), font: ui.Font.sized(size, face) })
+}
+
+fn pane_title(mut v: ui.View<Msg>, t: ui.Theme, title: str, focused: bool) {
+    let c = if focused { t.accent } else { t.muted }
+    v.text("title", title, text_style(mut v, c, 11.0, ui.FACE_SEMIBOLD))
+}
+
+fn draw_top(s: State, mut v: ui.View<Msg>, t: ui.Theme, w: f32) {
+    let bar = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.045)), pad: ui.Insets.xy(14.0, 7.0) })
+    v.row("top", ui.Box { h: .Fixed { pt: TOP_H }, align: .Center, gap: 14.0, style: bar }) { mut v =>
+        v.text("brand", "ThreadHop", text_style(mut v, t.text, 15.0, ui.FACE_SEMIBOLD))
+        let field = v.style(ui.Style { radius: 7.0, bg: .Some(t.bg), border_w: 1.0, border: .Some(if s.results_open { t.accent } else { t.border }), pad: ui.Insets.xy(10.0, 0.0) })
+        v.field("search", "Search every session (/)", s.query, ui.FieldSpec { w: .Fixed { pt: std.num.min(560.0, w * 0.42) }, h: .Fixed { pt: 32.0 }, style: field }) { move q => .SetQuery(q) }
+        v.on_key(.Enter, ui.Mods {}, .RunSearch)
+        v.on_key(.Escape, ui.Mods {}, .FieldDone(s.back))
+        v.on_key(.Down, ui.Mods {}, .FieldDone(.Results))
+        v.space()
+        let n = s.shown.len()
+        let count = if s.filter.is_empty() { "${s.sessions.len()} sessions" } else { "${n} of ${s.sessions.len()} sessions" }
+        v.text("count", count, text_style(mut v, t.muted, 12.0, ui.FACE_REGULAR))
+    }
+}
+
+fn draw_status(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
+    let bar = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.045)), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("status", ui.Box { h: .Fixed { pt: STATUS_H }, align: .Center, gap: 16.0, style: bar }) { mut v =>
+        let addr = s.address()
+        if !addr.is_empty() {
+            v.text("addr", addr, text_style(mut v, t.accent, 12.0, ui.FACE_MONO))
+        }
+        let hints = "j/k move · tab pane · enter open · space expand · y copy address · / search · f filter · 1-5 kinds · r refresh"
+        v.text("hints", hints, text_style(mut v, t.subtle, 11.0, ui.FACE_REGULAR))
+        v.space()
+        let msg = if !s.status.is_empty() { s.status.clone() } else if !s.notes.is_empty() { s.notes[0].clone() } else { "" }
+        v.text("msg", msg, text_style(mut v, t.muted, 11.5, ui.FACE_REGULAR))
+    }
+}
+
+// --- Sessions --------------------------------------------------------------
+
+fn draw_sessions(s: State, mut v: ui.View<Msg>, t: ui.Theme, w: f32, body_h: f32) {
+    let focused = s.focus == .Sessions
+    v.col("sessions", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: pane_style(mut v, t) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, align: .Center, gap: 8.0, style: head_style(mut v, t) }) { mut v =>
+            pane_title(mut v, t, "SESSIONS", focused)
+            let field = v.style(ui.Style { radius: 6.0, bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(8.0, 0.0) })
+            v.field("filter", "Filter by project or harness (f)", s.filter, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: field }) { move f => .SetFilter(f) }
+            v.on_key(.Enter, ui.Mods {}, .FieldDone(.Sessions))
+            v.on_key(.Escape, ui.Mods {}, .FieldDone(.Sessions))
+            v.on_key(.Down, ui.Mods {}, .FieldDone(.Sessions))
+        }
+        if s.shown.is_empty() {
+            draw_empty(s, mut v, t)
+            return
+        }
+        let cap = rows_in(body_h, SESSION_ROW_H)
+        let top = window_top(s.sel_session, s.shown.len(), cap)
+        let end = std.num.min(s.shown.len(), top + cap + 1)
+        let cols = chars_in(w - 24.0)
+        for j in top..end {
+            let r = s.sessions[s.shown[j]].clone()
+            let sel = j == s.sel_session
+            v.col_ix(j, ui.Box { h: .Fixed { pt: SESSION_ROW_H }, gap: 3.0, justify: .Center, style: row_style(mut v, t, sel, focused) }) { mut v =>
+                v.on_click(.SelectSession(j))
+                v.row("l1", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("h", r.harness, text_style(mut v, harness_color(r.harness), 11.0, ui.FACE_SEMIBOLD))
+                    v.text("p", threadhop.model.clip(if r.project.is_empty() { "-" } else { r.project }, 28), text_style(mut v, t.text, 13.0, ui.FACE_MEDIUM))
+                    v.space()
+                    let meta = "${threadhop.render.age(r.updated_at, s.now_ns)} · ${r.turns} ${if r.turns == 1 { "turn" } else { "turns" }}"
+                    v.text("m", meta, text_style(mut v, t.muted, 11.0, ui.FACE_REGULAR))
+                }
+                let title = if r.title.is_empty() { "(no prompt)" } else { r.title }
+                v.text("t", threadhop.model.clip(title, cols), text_style(mut v, if sel { t.text } else { t.muted }, 12.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+fn draw_empty(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
+    let pad = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+    v.col("empty", ui.Box { gap: 8.0, style: pad }) { mut v =>
+        if !s.loaded {
+            v.text("e1", "Loading the index…", text_style(mut v, t.muted, 13.0, ui.FACE_REGULAR))
+            return
+        }
+        if !s.sessions.is_empty() {
+            v.text("e1", "No session matches \"${s.filter}\".", text_style(mut v, t.text, 13.0, ui.FACE_MEDIUM))
+            v.text("e2", "Press f and clear the filter.", text_style(mut v, t.muted, 12.0, ui.FACE_REGULAR))
+            return
+        }
+        v.text("e1", "No coding-agent history found.", text_style(mut v, t.text, 14.0, ui.FACE_MEDIUM))
+        v.text("e2", "ThreadHop reads, under ${if s.home.is_empty() { "$$HOME" } else { s.home }}:", text_style(mut v, t.muted, 12.0, ui.FACE_REGULAR))
+        let mono = text_style(mut v, t.subtle, 11.5, ui.FACE_MONO)
+        v.text("e3", "  .claude/projects/**/*.jsonl", mono)
+        v.text("e4", "  .codex/sessions/**/rollout-*.jsonl", mono)
+        v.text("e5", "  .local/share/opencode/opencode.db", mono)
+        v.text("e6", "  .gemini/antigravity*/brain/*", mono)
+        v.text("e7", "Start a session in any of them, then press r.", text_style(mut v, t.muted, 12.0, ui.FACE_REGULAR))
+    }
+}
+
+// --- Turns -----------------------------------------------------------------
+
+fn draw_turns(s: State, mut v: ui.View<Msg>, t: ui.Theme, w: f32, body_h: f32) {
+    let focused = s.focus == .Turns
+    v.col("turns", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: pane_style(mut v, t) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, align: .Center, gap: 10.0, style: head_style(mut v, t) }) { mut v =>
+            pane_title(mut v, t, "OUTLINE", focused)
+            if s.session() is .Some(r) {
+                v.text("sid", r.short, text_style(mut v, t.accent, 12.0, ui.FACE_MONO))
+                v.on_click(.CopyText(r.short.clone()))
+                v.space()
+                v.text("n", "${s.turns.len()} turns", text_style(mut v, t.muted, 11.0, ui.FACE_REGULAR))
+            }
+        }
+        if s.turns.is_empty() {
+            let msg = if s.session_id().is_empty() { "" } else if s.turns_of == s.session_id() { "This session has no turns yet." } else { "Loading…" }
+            let pad = v.style(ui.Style { pad: ui.Insets.all(16.0), color: .Some(t.muted) })
+            v.text("none", msg, pad)
+            return
+        }
+        let cap = rows_in(body_h, TURN_ROW_H)
+        let top = window_top(s.sel_turn, s.turns.len(), cap)
+        let end = std.num.min(s.turns.len(), top + cap + 1)
+        let cols = chars_in(w - 80.0)
+        let short = s.session_short()
+        for i in top..end {
+            let r = s.turns[i].clone()
+            let sel = i == s.sel_turn
+            v.row_ix(i, ui.Box { h: .Fixed { pt: TURN_ROW_H }, gap: 10.0, align: .Center, style: row_style(mut v, t, sel, focused) }) { mut v =>
+                v.on_click(.SelectTurn(i))
+                let failed = r.line.contains("✗")
+                v.text_box("n", "t${r.n}", .Fixed { pt: 40.0 }, .Hug, text_style(mut v, if failed { red() } else { t.accent }, 12.0, ui.FACE_MONO))
+                let txt = threadhop.model.clip(strip_address(r.line, short), cols * 2)
+                v.text_box("l", txt, .Fill, .Hug, text_style(mut v, if sel { t.text } else { t.muted }, 12.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+/// An outline line without its leading address (the turn number is drawn beside it).
+pub fn strip_address(line: str, short: str) -> str {
+    let l = line.trim()
+    if !short.is_empty() && l.starts_with(short) {
+        let sp = l.find("  ") ?? 0
+        if sp > 0 { return l[sp..l.len()].trim() }
+    }
+    l
+}
+
+// --- Events ----------------------------------------------------------------
+
+fn kind_color(e: EventRow, t: ui.Theme) -> ui.Color {
+    match e.kind {
+        .Prompt => ink(125, 180, 255),
+        .Reply => t.text,
+        .Thinking => ink(190, 160, 240),
+        .ToolCall => ink(240, 190, 90),
+        .ToolResult => if e.is_error { red() } else { green() },
+    }
+}
+
+fn draw_events(s: State, mut v: ui.View<Msg>, t: ui.Theme, w: f32, body_h: f32) {
+    let focused = s.focus == .Events
+    v.col("events", ui.Box { w: .Fill, h: .Fill, style: pane_style(mut v, t) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, align: .Center, gap: 6.0, style: head_style(mut v, t) }) { mut v =>
+            pane_title(mut v, t, "EVENTS", focused)
+            v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+            for i in 0..5u64 {
+                let on = s.kinds[i]
+                let c = if on { ui.Color.over_srgb(t.bg, t.accent, 0.35) } else { t.bg }
+                let chip = v.style(ui.Style {
+                    radius: 11.0, bg: .Some(c), hover_bg: .Some(ui.Color.over_srgb(c, t.text, 0.08)), pressed_bg: .Some(c)
+                    border_w: 1.0, border: .Some(if on { t.accent } else { t.border }), pad: ui.Insets.xy(8.0, 2.0)
+                    color: .Some(if on { t.text } else { t.subtle }), font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+                })
+                v.button_styled("k${i}", "${i + 1} ${CHIP_NAMES[i]}", chip, .ToggleKind(i))
+            }
+            let field = v.style(ui.Style { radius: 6.0, bg: .Some(t.bg), border_w: 1.0, border: .Some(if s.tool.is_empty() { t.border } else { t.accent }), pad: ui.Insets.xy(8.0, 0.0) })
+            v.field("tool", "tool (t)", s.tool, ui.FieldSpec { w: .Fixed { pt: 110.0 }, h: .Fixed { pt: 26.0 }, style: field }) { move x => .SetTool(x) }
+            v.on_key(.Enter, ui.Mods {}, .FieldDone(.Events))
+            v.on_key(.Escape, ui.Mods {}, .FieldDone(.Events))
+            v.on_key(.Down, ui.Mods {}, .FieldDone(.Events))
+        }
+        if s.visible.is_empty() {
+            let msg = if s.events.is_empty() { if s.turns.is_empty() { "" } else { "Loading…" } } else { "${s.events.len()} events in this turn; none pass the kind and tool filters (0 shows all)." }
+            let pad = v.style(ui.Style { pad: ui.Insets.all(16.0), color: .Some(t.muted) })
+            v.text("none", msg, pad)
+            return
+        }
+        let cols = std.num.max(20u64, ((w - 44.0) / MONO_ADV).to_i64().to_u64())
+        let heights: Vec<f32> = []
+        for ix in s.visible {
+            let e = s.events[ix].clone()
+            let (_, lines, more) = card_text(e, s.is_expanded(e.n), cols)
+            heights.push(card_height(lines, more))
+        }
+        let top = events_top(heights.view_of(), s.sel_event, body_h)
+        let short = s.session_short()
+        let pad = v.style(ui.Style { pad: ui.Insets.all(10.0) })
+        v.scroll("list-t${s.events_turn}-${top}", ui.Box { h: .Fill, gap: 8.0, style: pad }) { mut v =>
+            let used: f32 = 0.0
+            for j in top..s.visible.len() {
+                if used > body_h * 3.0 { break }
+                used += heights[j] + 8.0
+                let e = s.events[s.visible[j]].clone()
+                draw_card(s, mut v, t, e, j, short, cols)
+            }
+        }
+    }
+}
+
+fn draw_card(s: State, mut v: ui.View<Msg>, t: ui.Theme, e: EventRow, j: u64, short: str, cols: u64) {
+    let sel = j == s.sel_event
+    let focused = s.focus == .Events
+    let expanded = s.is_expanded(e.n)
+    let err = e.kind == .ToolResult && e.is_error
+    let base = if err { ui.Color.over_srgb(t.bg, red(), 0.13) } else { ui.Color.over_srgb(t.bg, t.text, 0.035) }
+    let border = if sel && focused { t.accent } else if err { ui.Color.over_srgb(t.bg, red(), 0.6) } else if sel { t.muted } else { ui.Color.over_srgb(t.bg, t.text, 0.08) }
+    let card = v.style(ui.Style { radius: 7.0, bg: .Some(base), border_w: if sel { 1.5 } else { 1.0 }, border: .Some(border), pad: ui.Insets.xy(10.0, 7.0), clip_children: true })
+    v.col_ix(j, ui.Box { gap: 4.0, style: card }) { mut v =>
+        v.on_click(.SelectEvent(j))
+        let addr = threadhop.model.event_address(short, e.turn, e.n)
+        v.row("h", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text("a", addr, text_style(mut v, t.accent, 12.0, ui.FACE_MONO))
+            v.on_click(.CopyText(addr.clone()))
+            let label = if e.tool.is_empty() { e.kind.name() } else { "${e.kind.name()} ${e.tool}" }
+            v.text("k", label, text_style(mut v, kind_color(e, t), 12.0, ui.FACE_SEMIBOLD))
+            if e.kind == .ToolResult {
+                v.text("x", if e.is_error { "✗ error" } else { "✓" }, text_style(mut v, if e.is_error { red() } else { green() }, 12.0, ui.FACE_BOLD))
+            }
+            v.space()
+            let (_, _, cut) = card_text(e, false, cols)
+            let foldable = cut || (e.kind == .ToolCall && e.text.contains("\n")) || (e.kind == .ToolResult && e.text.trim().contains("\n"))
+            let fold = if !foldable { "" } else if expanded { "▾ " } else { "▸ " }
+            v.text("s", "${fold}${threadhop.tools.size_text(e.text.len())} · ${threadhop.render.age(e.ts, s.now_ns)}", text_style(mut v, t.subtle, 11.0, ui.FACE_REGULAR))
+        }
+        let (txt, _, more) = card_text(e, expanded, cols)
+        let body_c = if e.kind == .Thinking || (e.kind == .ToolResult && !expanded) { t.muted } else { t.text }
+        v.text("b", txt, text_style(mut v, body_c, MONO_PT, ui.FACE_MONO))
+        if more {
+            v.text("m", if expanded { "… cut here; read ${addr} for the rest" } else { "… enter or space to expand" }, text_style(mut v, t.subtle, 11.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+// --- Search results --------------------------------------------------------
+
+fn draw_results(s: State, mut v: ui.View<Msg>, t: ui.Theme, w: f32, h: f32) {
+    let focused = s.focus == .Results
+    let panel = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.06)), border_w: 1.0, border: .Some(t.accent), radius: 8.0
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.5, clip_children: true, pad: ui.Insets.xy(0.0, 6.0)
+    })
+    let pw = std.num.min(w - 28.0, 980.0)
+    let ph = std.num.min(h - 24.0, 60.0 + s.hits.len().to_f32() * HIT_ROW_H)
+    let outer = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 0.0 } })
+    v.col("results-wrap", ui.Box { style: outer }) { mut v =>
+        v.col("results", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, style: panel }) { mut v =>
+            v.row("rh", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                pane_title(mut v, t, "RESULTS", focused)
+                v.text("q", "${s.hits.len()} hits for \"${s.hits_for}\" (BM25)", text_style(mut v, t.muted, 11.5, ui.FACE_REGULAR))
+                v.space()
+                v.text("hint", "enter opens · esc closes", text_style(mut v, t.subtle, 11.0, ui.FACE_REGULAR))
+            }
+            if s.hits.is_empty() {
+                v.text("none", "No hits. Try fewer or different words.", text_style(mut v, t.muted, 12.0, ui.FACE_REGULAR))
+                return
+            }
+            let cap = rows_in(ph - 40.0, HIT_ROW_H)
+            let top = window_top(s.sel_hit, s.hits.len(), cap)
+            let end = std.num.min(s.hits.len(), top + cap)
+            let cols = chars_in(pw - 40.0)
+            for i in top..end {
+                let hr = s.hits[i].clone()
+                let sel = i == s.sel_hit
+                v.col_ix(i, ui.Box { h: .Fixed { pt: HIT_ROW_H }, gap: 3.0, justify: .Center, style: row_style(mut v, t, sel, focused) }) { mut v =>
+                    v.on_click(.OpenHit(i))
+                    v.row("l1", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        v.text("h", hr.harness, text_style(mut v, harness_color(hr.harness), 11.0, ui.FACE_SEMIBOLD))
+                        v.text("a", threadhop.model.event_address(hr.short, hr.turn, hr.n), text_style(mut v, t.accent, 12.0, ui.FACE_MONO))
+                        v.text("k", hr.label, text_style(mut v, if hr.label.contains("✗") { red() } else { t.text }, 12.0, ui.FACE_MEDIUM))
+                        v.text("p", if hr.project.is_empty() { "-" } else { hr.project }, text_style(mut v, t.muted, 11.5, ui.FACE_REGULAR))
+                        v.space()
+                        v.text("g", threadhop.render.age(hr.ts, s.now_ns), text_style(mut v, t.subtle, 11.0, ui.FACE_REGULAR))
+                    }
+                    v.text("sn", threadhop.model.clip(hr.snippet, cols), text_style(mut v, t.muted, 12.0, ui.FACE_REGULAR))
+                }
+            }
+        }
+    }
+}
