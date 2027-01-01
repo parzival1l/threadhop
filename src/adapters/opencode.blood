@@ -1,0 +1,674 @@
+namespace threadhop.adapters.opencode
+
+// OpenCode SQLite (`$XDG_DATA_HOME/opencode/opencode*.db`) to events.
+//
+// - The database is opened read-only with bsqlite and read inside one read transaction, so
+//   every query of a read sees the same snapshot. Nothing is ever written.
+// - The layout is picked per database:
+//   - v1 (every release through 1.19.x, and the `dev` npm channel's `opencode-dev.db`):
+//     `session`, `message`, `part` (`packages/core/src/session/sql.ts` @ v1.19.6). Used when
+//     there is no `session_v2` table. `session_message` exists there but stays empty.
+//   - v2 (the `v2` branch and unreleased `dev`): `session_v2`, `session_message` and, on
+//     current `dev`, `session_part`.
+//   Anything else fails as an unknown schema (`threadhop.adapters.SCHEMA_UNKNOWN`).
+// - A session with `parent_id` is a subagent: a child session of its parent. A `task` tool
+//   part names the child in `state.metadata.sessionId`, which links the call to it; its
+//   `subagent_type` is the agent label.
+// - v1: messages `ORDER BY time_created, id`, their parts `ORDER BY id` (both IDs ascend).
+//   `data.role` `user` → a prompt from its `text` parts (`synthetic` and `ignored` parts left
+//   out; only files → "[attachment]"). `assistant` parts: `text` → reply, `reasoning` →
+//   thinking, `tool` → tool_call plus a tool_result once `completed` or `error`. A completed
+//   tool whose `metadata.exit` is nonzero (a failed shell command) is an error result. A
+//   `pending` part is skipped; `step-*`, `patch`, `snapshot`, `file`, `agent`, `subtask`,
+//   `retry`, `compaction` parts and compaction summaries (`summary: true`) show nothing.
+// - v2: messages come from `session_message ORDER BY seq`. An assistant message takes its
+//   content from `session_part ORDER BY ordinal` when that table holds parts for it, else from
+//   the inline `data.content` array. `user` → prompt. Parts as in v1 (`streaming` is skipped,
+//   `error` sets the flag). Other message types (synthetic, system, shell, skill, compaction,
+//   idle, *-switched) are ignored.
+// - Rows are updated in place, so the adapter keeps a per-session change signature in its
+//   state (session `time_updated`, message and part counts, max `seq` and max row
+//   `time_updated`). A session whose signature moved, or which was still open (an assistant
+//   message without `time.completed`) at the last read, is read again in full; when its
+//   events differ from what was emitted (compared by hash), the batch resets the session and
+//   emits all of its events again. Sessions that disappeared are reset.
+
+/// Stop taking further changed sessions into one batch after this many events (`more`).
+const EVENT_BUDGET: u64 = 20_000
+
+/// Message types that are valid but show nothing.
+const IGNORED_TYPES: [str; 9] = ["synthetic", "system", "shell", "skill", "compaction", "idle", "agent-switched", "model-switched", "location-switched"]
+
+/// Every `opencode*.db` directly under `root` (the release DB and channel DBs).
+pub fn discover(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try std.sys.Fs.list(root)
+    let .Ok(list) = move entries else { return out }
+    for e in list {
+        if e.kind == .File && e.name.starts_with("opencode") && e.name.ends_with(".db") { out.push(std.path.join(root, e.name)) }
+    }
+    out.sort()
+    out
+}
+
+/// What the adapter remembers about one session between reads.
+struct Seen {
+    sig: str
+    hash: u64
+    /// An assistant message was still running at the last read: read it again next time.
+    open: bool
+    /// Records skipped in this session at the last read (only increases are reported).
+    skipped: u64
+}
+
+fn decode_state(s: str) -> Map<str, Seen> {
+    let out: Map<str, Seen> = Map.new()
+    let lines = s.split("\n")
+    if lines.len() == 0 || lines[0] != "oc1" { return out }
+    for i in 1..lines.len() {
+        let f = lines[i].split("\t")
+        if f.len() != 5 { continue }
+        let hash = std.num.parse_u64(f[2]) ?? 0
+        let skipped = std.num.parse_u64(f[4]) ?? 0
+        out.put(f[0].clone(), Seen { sig: f[1].clone(), hash, open: f[3] == "1", skipped })
+    }
+    out
+}
+
+fn encode_state(m: Map<str, Seen>) -> str {
+    let ids = m.keys()
+    ids.sort()
+    let out: str = "oc1"
+    for id in ids {
+        if m.get_view(id) is .Some(s) {
+            out.push("\n${id}\t${s.sig}\t${s.hash}\t${if s.open { "1" } else { "0" }}\t${s.skipped}")
+        }
+    }
+    out
+}
+
+pub fn read(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res = try read_db(src)
+    match move res {
+        .Ok(b) => b,
+        .Err(e) => {
+            let kind: std.sys.IoKind = match e {
+                .Busy => .WouldBlock,
+                .Io => .Other { code: 5 },
+                .NotFound => .Other { code: threadhop.adapters.SCHEMA_UNKNOWN },
+                _ => .Invalid,
+            }
+            fail std.sys.IoError { kind, path: src.path.clone() }
+        }
+    }
+}
+
+fn read_db(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(src.path)?
+    defer bsqlite.Database.close(move db)
+    // One pinned snapshot for every query below. A reader that cannot pin still reads
+    // consistently enough: the next stat change reads the moved sessions again.
+    let pinned = (try db.exec("BEGIN")).is_ok()
+    let res = try read_snapshot(mut db, src)
+    // Ending a read-only transaction writes nothing; closing the reader ends it anyway.
+    if pinned { let _ = try db.exec("COMMIT") }
+    match move res { .Ok(b) => b, .Err(e) => fail e }
+}
+
+/// Which tables a database keeps its sessions in.
+@derive(Copy)
+struct Layout {
+    /// v1 `session`/`message`/`part` rather than v2 `session_v2`/`session_message`.
+    v1: bool
+    /// v2 with a `session_part` table.
+    split: bool
+}
+
+fn read_snapshot(mut db: bsqlite.Database, src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_v2', 'session_message', 'session_part', 'session', 'message', 'part')")?
+    let names: Set<str> = Set.new()
+    for r in 0..tables.len() { names.insert(cell_str(tables, r, 0)) }
+    let layout = if names.contains("session_v2") && names.contains("session_message") {
+        Layout { v1: false, split: names.contains("session_part") }
+    } else if !names.contains("session_v2") && names.contains("session") && names.contains("message") && names.contains("part") {
+        Layout { v1: true, split: true }
+    } else {
+        fail bsqlite.Error.NotFound
+    }
+
+    let msg_sig: Map<str, str> = Map.new()
+    let ms = if layout.v1 {
+        db.query("SELECT session_id, count(*), 0, max(time_updated) FROM message GROUP BY session_id")?
+    } else {
+        db.query("SELECT session_id, count(*), max(seq), max(time_updated) FROM session_message GROUP BY session_id")?
+    }
+    for r in 0..ms.len() { msg_sig.put(cell_str(ms, r, 0), "${cell_i64(ms, r, 1)}:${cell_i64(ms, r, 2)}:${cell_i64(ms, r, 3)}") }
+    let part_sig: Map<str, str> = Map.new()
+    if layout.split {
+        let ps = db.query(if layout.v1 { "SELECT session_id, count(*), max(time_updated) FROM part GROUP BY session_id" } else { "SELECT session_id, count(*), max(time_updated) FROM session_part GROUP BY session_id" })?
+        for r in 0..ps.len() { part_sig.put(cell_str(ps, r, 0), "${cell_i64(ps, r, 1)}:${cell_i64(ps, r, 2)}") }
+    }
+
+    let old = decode_state(src.state)
+    let next: Map<str, Seen> = Map.new()
+    let batch = threadhop.adapters.Batch { cursor: src.cursor + 1 }
+    let sessions = db.query(if layout.v1 { "SELECT id, parent_id, directory, title, time_created, time_updated FROM session ORDER BY id" } else { "SELECT id, parent_id, directory, title, time_created, time_updated FROM session_v2 ORDER BY id" })?
+    for r in 0..sessions.len() {
+        let id = cell_str(sessions, r, 0)
+        if id.is_empty() { continue }
+        let updated = cell_i64(sessions, r, 5)
+        let ms_part = match msg_sig.get_view(id) { .Some(s) => s.to_owned(), .None => "0:0:0" }
+        let ps_part = match part_sig.get_view(id) { .Some(s) => s.to_owned(), .None => "0:0" }
+        let sig = "${updated}:${ms_part}:${ps_part}"
+        let prev: Option<Seen> = match old.get_view(id) { .Some(s) => .Some(s.to_owned()), .None => .None }
+        if prev is .Some(p) {
+            if p.sig == sig && !p.open { next.put(id.clone(), p.clone()); continue }
+        }
+        if batch.events.len() >= EVENT_BUDGET {
+            // Leave it for the next read: its old entry (if any) keeps it marked as changed.
+            batch.more = true
+            if prev is .Some(p) { next.put(id.clone(), p.clone()) }
+            continue
+        }
+        let meta = threadhop.adapters.SessionMeta {
+            id: id.clone(),
+            cwd: cell_str(sessions, r, 2),
+            title: cell_str(sessions, r, 3),
+            started_at: iso_ms(cell_i64(sessions, r, 4)),
+            updated_at: iso_ms(updated),
+            parent: if cell_is_null(sessions, r, 1) { "" } else { cell_str(sessions, r, 1) },
+        }
+        let read = if layout.v1 { session_events_v1(mut db, id)? } else { session_events(mut db, id, layout.split)? }
+        let hash = events_hash(read.events.view_of())
+        let prev_skipped = match prev { .Some(p) => p.skipped, .None => 0 }
+        if read.skipped > prev_skipped { batch.skipped += read.skipped - prev_skipped }
+        next.put(id.clone(), Seen { sig, hash, open: read.open, skipped: read.skipped })
+        batch.sessions.push(meta)
+        batch.links.append_move(move read.links)
+        match prev {
+            .Some(p) => {
+                if p.hash == hash { continue }
+                batch.resets.push(id.clone())
+            }
+            .None => (),
+        }
+        batch.events.append_move(move read.events)
+    }
+    // Sessions that are gone.
+    let gone: Vec<str> = []
+    for id in old.keys_view() { if !next.contains(id) { gone.push(id.clone()) } }
+    gone.sort()
+    for id in gone { batch.resets.push(id.clone()) }
+    batch.state = encode_state(next)
+    batch
+}
+
+struct SessionRead {
+    events: Vec<threadhop.adapters.NewEvent>
+    open: bool
+    skipped: u64
+    links: Vec<threadhop.adapters.Link> = []
+}
+
+/// Every event of one session, in `seq` then `ordinal` order.
+fn session_events(mut db: bsqlite.Database, sid: str, split: bool) -> SessionRead needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = SessionRead { events: [], open: false, skipped: 0 }
+    let msgs = db.query_params("SELECT id, type, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq", [bsqlite.OwnedVal.text(sid)])?
+    // Part rows by message: the range of rows in `parts` (ordered by message, then ordinal).
+    let ranges: Map<str, (u64, u64)> = Map.new()
+    let parts = if split {
+        db.query_params("SELECT message_id, time_created, time_updated, data FROM session_part WHERE session_id = ? ORDER BY message_id, ordinal", [bsqlite.OwnedVal.text(sid)])?
+    } else {
+        db.query("SELECT 1 WHERE 0")?
+    }
+    part_ranges(parts, mut ranges)
+    let prompted = false
+    for r in 0..msgs.len() {
+        let ty = cell_str(msgs, r, 1)
+        let ts = iso_ms(cell_i64(msgs, r, 2))
+        if ty == "user" {
+            match try user_event(cell_bytes(msgs, r, 3), sid, ts) {
+                .Ok(.Some(ev)) => { out.events.push(ev); prompted = true }
+                .Ok(.None) => (),
+                .Err(_) => out.skipped += 1,
+            }
+            continue
+        }
+        if ty != "assistant" {
+            if !is_in(ty, IGNORED_TYPES) { out.skipped += 1 }
+            continue
+        }
+        let evs: Vec<threadhop.adapters.NewEvent> = []
+        let mid = cell_str(msgs, r, 0)
+        let completed = match try assistant_completed(cell_bytes(msgs, r, 3)) {
+            .Ok(done) => done,
+            .Err(_) => { out.skipped += 1; continue }
+        }
+        if !completed { out.open = true }
+        match ranges.get_view(mid) {
+            .Some(range) => {
+                for p in range.0..range.1 {
+                    let row_ts = iso_ms(cell_i64(parts, p, 1))
+                    let row_done = iso_ms(cell_i64(parts, p, 2))
+                    let ok = try part_row_events(cell_bytes(parts, p, 3), sid, row_ts, row_done, mut evs, mut out.links)
+                    if ok is .Err(_) { out.skipped += 1 }
+                }
+            }
+            .None => {
+                if (try inline_parts(cell_bytes(msgs, r, 3), sid, ts, mut evs, mut out.links)) is .Err(_) { out.skipped += 1 }
+            }
+        }
+        // Events before the session's first prompt are left out (the index would drop them).
+        if prompted { out.events.append_move(move evs) }
+    }
+    out
+}
+
+/// Row ranges of `parts` (sorted by message ID in column 0) by message ID.
+fn part_ranges(parts: bsqlite.RowSet, mut ranges: Map<str, (u64, u64)>) {
+    let a: u64 = 0
+    while a < parts.len() {
+        let mid = cell_str(parts, a, 0)
+        let b = a + 1
+        while b < parts.len() && cell_str(parts, b, 0) == mid { b += 1 }
+        ranges.put(mid, (a, b))
+        a = b
+    }
+}
+
+/// Every event of one v1 session: messages by creation time, their parts by ID.
+fn session_events_v1(mut db: bsqlite.Database, sid: str) -> SessionRead needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = SessionRead { events: [], open: false, skipped: 0 }
+    let msgs = db.query_params("SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created, id", [bsqlite.OwnedVal.text(sid)])?
+    let parts = db.query_params("SELECT message_id, time_created, time_updated, data FROM part WHERE session_id = ? ORDER BY message_id, id", [bsqlite.OwnedVal.text(sid)])?
+    let ranges: Map<str, (u64, u64)> = Map.new()
+    part_ranges(parts, mut ranges)
+    let prompted = false
+    for r in 0..msgs.len() {
+        let ts = iso_ms(cell_i64(msgs, r, 1))
+        let range: (u64, u64) = match ranges.get_view(cell_str(msgs, r, 0)) { .Some(x) => (x.0, x.1), .None => (0, 0) }
+        let head = match try v1_message_head(cell_bytes(msgs, r, 2)) {
+            .Ok(h) => h,
+            .Err(_) => { out.skipped += 1; continue }
+        }
+        if head.role == "user" {
+            let texts: Vec<str> = []
+            let files = false
+            for p in range.0..range.1 {
+                match try v1_user_part(cell_bytes(parts, p, 3)) {
+                    .Ok(.Text(t)) => texts.push(t),
+                    .Ok(.File) => files = true,
+                    .Ok(.Nothing) => (),
+                    .Err(_) => out.skipped += 1,
+                }
+            }
+            let text = threadhop.adapters.claude.strip_tag(std.text.join(texts, "\n\n"), "system-reminder").trim()
+            if text.is_empty() && files { text = "[attachment]" }
+            if !text.is_empty() {
+                out.events.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .Prompt, ts, text })
+                prompted = true
+            }
+            continue
+        }
+        if head.role != "assistant" { out.skipped += 1; continue }
+        if head.summary { continue }
+        if !head.completed { out.open = true }
+        let evs: Vec<threadhop.adapters.NewEvent> = []
+        for p in range.0..range.1 {
+            let row_ts = iso_ms(cell_i64(parts, p, 1))
+            let row_done = iso_ms(cell_i64(parts, p, 2))
+            if (try part_row_events(cell_bytes(parts, p, 3), sid, row_ts, row_done, mut evs, mut out.links)) is .Err(_) { out.skipped += 1 }
+        }
+        // Events before the session's first prompt are left out (the index would drop them).
+        if prompted { out.events.append_move(move evs) }
+    }
+    out
+}
+
+/// What a v1 message row's `data` says about the message itself.
+struct V1Head {
+    role: str
+    /// An assistant message with `time.completed`.
+    completed: bool
+    /// A compaction summary (`summary: true` on an assistant message).
+    summary: bool
+}
+
+fn v1_message_head(b: Option<[u8]>) -> V1Head fails { std.json.Bad } {
+    let c = object_root(b)?
+    let summary = match c.opt_field("summary")? {
+        .Some(v) => if v.kind()? == .Bool { v.as_bool()? } else { false },
+        .None => false,
+    }
+    V1Head { role: str_field(c, "role")?, completed: completed_time(c)?, summary }
+}
+
+enum UserPart { Text(str), File, Nothing }
+
+/// A v1 user part: its prompt text, a file attachment, or nothing to show.
+fn v1_user_part(b: Option<[u8]>) -> UserPart fails { std.json.Bad } {
+    let c = object_root(b)?
+    let ty = str_field(c, "type")?
+    if ty == "file" { return .File }
+    if ty != "text" || bool_field(c, "synthetic")? || bool_field(c, "ignored")? { return .Nothing }
+    .Text(str_field(c, "text")?)
+}
+
+/// The text bytes of cell (`r`, `c`), `.None` when it is not text.
+fn cell_bytes(rs: bsqlite.RowSet, r: u64, c: u64) -> Option<[u8]> {
+    let .Some(v) = rs.cell(r, c) else { return .None }
+    match v {
+        .Text(b) => .Some(b.view_of()),
+        _ => .None,
+    }
+}
+
+/// A cursor on one complete JSON value; fails when `b` is not exactly one valid value.
+fn json_root(b: [u8]) -> std.json.Cursor fails { std.json.Bad } {
+    let c = std.json.Cursor.new(b)
+    let probe = c
+    probe.skip_value()?
+    c
+}
+
+fn user_event(b: Option<[u8]>, sid: str, ts: str) -> Option<threadhop.adapters.NewEvent> fails { std.json.Bad } {
+    let c = object_root(b)?
+    let text = threadhop.adapters.claude.strip_tag(str_field(c, "text")?, "system-reminder").trim()
+    if text.is_empty() {
+        let .Some(files) = c.opt_field("files")? else { return .None }
+        if files.kind()? != .Array { return .None }
+        let it = files
+        if it.next_elem()? is .None { return .None }
+        text = "[attachment]"
+    }
+    .Some(threadhop.adapters.NewEvent { session: sid.clone(), kind: .Prompt, ts: ts.clone(), text })
+}
+
+fn assistant_completed(b: Option<[u8]>) -> bool fails { std.json.Bad } {
+    completed_time(object_root(b)?)?
+}
+
+/// Whether `time.completed` is set.
+fn completed_time(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(t) = c.opt_field("time")? else { return false }
+    if t.kind()? != .Object { return false }
+    match t.opt_field("completed")? {
+        .Some(v) => v.kind()? == .Number,
+        .None => false,
+    }
+}
+
+/// A JSON object cell; fails when missing, malformed or not an object.
+fn object_root(b: Option<[u8]>) -> std.json.Cursor fails { std.json.Bad } {
+    let .Some(bytes) = b else { fail std.json.Bad { at: 0, expected: "a JSON text cell", found: .Missing } }
+    let c = json_root(bytes)?
+    if c.kind()? != .Object { fail std.json.Bad { at: 0, expected: "an object", found: .Other } }
+    c
+}
+
+/// The inline `data.content` parts of an assistant message.
+fn inline_parts(b: Option<[u8]>, sid: str, ts: str, mut out: Vec<threadhop.adapters.NewEvent>, mut links: Vec<threadhop.adapters.Link>) fails { std.json.Bad } {
+    let c = object_root(b)?
+    let .Some(content) = c.opt_field("content")? else { return }
+    if content.kind()? != .Array { return }
+    let it = content
+    while it.next_elem()? is .Some(p) { part_events(p, sid, ts, "", mut out, mut links)? }
+}
+
+/// The events of one `session_part` row.
+fn part_row_events(b: Option<[u8]>, sid: str, ts: str, done: str, mut out: Vec<threadhop.adapters.NewEvent>, mut links: Vec<threadhop.adapters.Link>) fails { std.json.Bad } {
+    part_events(object_root(b)?, sid, ts, done, mut out, mut links)?
+}
+
+/// The events of one assistant part, v1 or v2 shape. `ts` is the part's creation time from its
+/// row (or the message's), `done` its row update time.
+fn part_events(p: std.json.Cursor, sid: str, ts: str, done: str, mut out: Vec<threadhop.adapters.NewEvent>, mut links: Vec<threadhop.adapters.Link>) fails { std.json.Bad } {
+    if p.kind()? != .Object { return }
+    let ty = str_field(p, "type")?
+    let created = time_field(p, "created")?
+    let at = if created.is_empty() { ts.clone() } else { created }
+    if ty == "text" || ty == "reasoning" {
+        if bool_field(p, "synthetic")? || bool_field(p, "ignored")? { return }
+        let text = str_field(p, "text")?.trim()
+        if !text.is_empty() {
+            out.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: if ty == "text" { .Reply } else { .Thinking }, ts: at, text })
+        }
+        return
+    }
+    if ty != "tool" { return }
+    // v2: `name`, `id`; v1: `tool`, `callID`.
+    let name = str_field(p, "name")?
+    if name.is_empty() { name = str_field(p, "tool")? }
+    let tool = if name.is_empty() { "unknown" } else { name }
+    let call_id = str_field(p, "id")?
+    if call_id.is_empty() { call_id = str_field(p, "callID")? }
+    let .Some(state) = p.opt_field("state")? else { return }
+    if state.kind()? != .Object { return }
+    let status = str_field(state, "status")?
+    if status == "streaming" || status == "pending" { return }
+    let input_raw: str = "{}"
+    let abbr = tool.clone()
+    let paths: Vec<str> = []
+    let agent: str = ""
+    if state.opt_field("input")? is .Some(input) {
+        if input.kind()? == .Object {
+            input_raw = std.text.from_utf8_slice(input.raw()?) ?? "{}"
+            abbr = abbreviate(tool, input)?
+            paths = tool_paths(tool, input)?
+            agent = str_field(input, "subagent_type")?
+        }
+    }
+    if (tool == "task" || tool == "subagent") && !call_id.is_empty() {
+        if state.opt_field("metadata")? is .Some(m) {
+            if m.kind()? == .Object {
+                let child = str_field(m, "sessionId")?
+                if !child.is_empty() { links.push(threadhop.adapters.Link { child, parent: sid.clone(), call_id: call_id.clone(), agent }) }
+            }
+        }
+    }
+    out.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .ToolCall, ts: at.clone(), tool: tool.clone(), paths, call_id: call_id.clone(), text: "${abbr}\n${input_raw}" })
+    if status != "completed" && status != "error" { return }
+    // v2 keeps times on the part, v1 on the state (`time.end`).
+    let finished = time_field(p, "completed")?
+    if finished.is_empty() { finished = time_field(state, "end")? }
+    let rts = if !finished.is_empty() { finished } else if !done.is_empty() { done.clone() } else { at }
+    let text = content_text(state)?
+    let is_error = status == "error" || exit_code(state)? != 0
+    if status == "error" {
+        let msg = match state.opt_field("error")? {
+            .Some(e) => {
+                let k = e.kind()?
+                if k == .Object { str_field(e, "message")? } else if k == .Str { e.as_str()? } else { "" }
+            }
+            .None => "",
+        }
+        if !msg.is_empty() { text = if text.is_empty() { msg } else { "${msg}\n${text}" } }
+    }
+    out.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .ToolResult, ts: rts, tool: tool.clone(), is_error, call_id, text })
+}
+
+/// `metadata.exit` of a tool state (a shell command's exit status), 0 when absent.
+fn exit_code(state: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    let .Some(m) = state.opt_field("metadata")? else { return 0 }
+    if m.kind()? != .Object { return 0 }
+    let .Some(v) = m.opt_field("exit")? else { return 0 }
+    if v.kind()? == .Number { v.as_i64()? } else { 0 }
+}
+
+/// The tool's output: v1 `state.output`, or v2 `state.content` text items joined (file items
+/// show as `[file name]`).
+fn content_text(state: std.json.Cursor) -> str fails { std.json.Bad } {
+    let output = str_field(state, "output")?
+    if !output.is_empty() { return output }
+    let .Some(content) = state.opt_field("content")? else { return "" }
+    if content.kind()? != .Array { return "" }
+    let parts: Vec<str> = []
+    let it = content
+    while it.next_elem()? is .Some(item) {
+        if item.kind()? != .Object { continue }
+        let ty = str_field(item, "type")?
+        if ty == "text" {
+            parts.push(str_field(item, "text")?)
+        } else if ty == "file" {
+            let n = str_field(item, "name")?
+            parts.push(if n.is_empty() { "[file]" } else { "[file ${n}]" })
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Tool calls: abbreviations and paths for OpenCode tool names
+// ---------------------------------------------------------------------------
+
+fn input_path(input: std.json.Cursor) -> str fails { std.json.Bad } {
+    let p = str_field(input, "path")?
+    if !p.is_empty() { return p }
+    str_field(input, "filePath")?
+}
+
+fn base_or(path: str, fallback: str) -> str {
+    if path.is_empty() { fallback } else { threadhop.adapters.basename(path) }
+}
+
+pub fn abbreviate(tool: str, input: std.json.Cursor) -> str fails { std.json.Bad } {
+    if tool == "bash" || tool == "shell" {
+        let cmd = threadhop.model.first_line(str_field(input, "command")?.trim())
+        return if cmd.is_empty() { "$ command" } else { threadhop.model.clip("$ ${cmd}", 160) }
+    }
+    if tool == "read" { return "Reading ${base_or(input_path(input)?, "file")}" }
+    if tool == "write" { return "Writing ${base_or(input_path(input)?, "file")}" }
+    if tool == "edit" { return "Editing ${base_or(input_path(input)?, "file")}" }
+    if tool == "patch" || tool == "apply_patch" {
+        let ps = patch_paths(str_field(input, "patchText")?)
+        if ps.is_empty() { return "Patching files" }
+        let names: Vec<str> = []
+        for p in ps { names.push(threadhop.adapters.basename(p)) }
+        return threadhop.model.clip("Patching ${std.text.join(names, ", ")}", 160)
+    }
+    if tool == "glob" {
+        let p = str_field(input, "pattern")?
+        return if p.is_empty() { "Searching files" } else { "Searching for ${p}" }
+    }
+    if tool == "grep" {
+        let p = str_field(input, "pattern")?
+        return if p.is_empty() { "Searching content" } else { "Searching for '${p}'" }
+    }
+    if tool == "ls" || tool == "list" { return "Listing ${base_or(input_path(input)?, ".")}" }
+    if tool == "task" || tool == "subagent" {
+        let d = str_field(input, "description")?
+        return if d.is_empty() { "Running agent" } else { "Agent: ${d}" }
+    }
+    if tool == "webfetch" { return "Fetching ${threadhop.model.clip(str_field(input, "url")?, 60)}" }
+    if tool == "todowrite" { return "Updating todo list" }
+    tool.clone()
+}
+
+pub fn tool_paths(tool: str, input: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if tool == "read" || tool == "write" || tool == "edit" || tool == "glob" || tool == "grep" || tool == "ls" || tool == "list" {
+        push_path(mut out, input_path(input)?)
+    } else if tool == "patch" || tool == "apply_patch" {
+        for p in patch_paths(str_field(input, "patchText")?) { push_path(mut out, p) }
+    } else if tool == "bash" || tool == "shell" {
+        for p in threadhop.adapters.claude.command_paths(str_field(input, "command")?) { push_path(mut out, p) }
+    }
+    out
+}
+
+/// Files named on `*** Add File:` / `*** Update File:` / `*** Delete File:` lines of a patch.
+fn patch_paths(patch: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in patch.lines() {
+        let t = l.trim()
+        for head in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "] {
+            if t.starts_with(head) { push_path(mut out, t[head.len()..t.len()].trim()) }
+        }
+    }
+    out
+}
+
+fn push_path(mut out: Vec<str>, p: str) {
+    if !p.is_empty() && !out.contains(p) { out.push(p.clone()) }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn is_in(name: str, set: [str]) -> bool {
+    for s in set { if s == name { return true } }
+    false
+}
+
+/// A string field, or "" when missing, null or not a string.
+fn str_field(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return "" }
+    if v.kind()? == .Str { v.as_str()? } else { "" }
+}
+
+fn bool_field(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return false }
+    if v.kind()? == .Bool { v.as_bool()? } else { false }
+}
+
+/// `time.<key>` (epoch milliseconds) as ISO-8601, or "".
+fn time_field(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(t) = c.opt_field("time")? else { return "" }
+    if t.kind()? != .Object { return "" }
+    let .Some(v) = t.opt_field(key)? else { return "" }
+    if v.kind()? != .Number { return "" }
+    iso_ms(v.as_i64()?)
+}
+
+fn cell_str(rs: bsqlite.RowSet, r: u64, c: u64) -> str {
+    if rs.cell(r, c) is .Some(v) {
+        match v {
+            .Text(b) => std.text.from_utf8_lossy(b.view_of()),
+            .Int(i) => "${i}",
+            _ => "",
+        }
+    } else { "" }
+}
+
+fn cell_i64(rs: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    if rs.cell(r, c) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+fn cell_is_null(rs: bsqlite.RowSet, r: u64, c: u64) -> bool {
+    if rs.cell(r, c) is .Some(v) { v.is_null() } else { true }
+}
+
+fn pad(n: u64, width: u64) -> str {
+    let s = "${n}"
+    while s.len() < width { s = "0${s}" }
+    s
+}
+
+/// Epoch milliseconds as `2026-01-02T03:04:05.678Z`; "" for 0 or less.
+pub fn iso_ms(ms: i64) -> str {
+    if ms <= 0 { return "" }
+    let dt = std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 })
+    let t = dt.time
+    "${std.time.format_date(dt.date)}T${pad(t.hour.to_u64(), 2)}:${pad(t.minute.to_u64(), 2)}:${pad(t.second.to_u64(), 2)}.${pad((t.nano / 1_000_000).to_u64(), 3)}Z"
+}
+
+/// A hash of everything the index stores for a list of events.
+fn events_hash(evs: [threadhop.adapters.NewEvent]) -> u64 {
+    let h = std.hash.Xxh64.new(0)
+    for e in evs {
+        mix(mut h, e.kind.name())
+        mix(mut h, e.ts)
+        mix(mut h, e.tool)
+        mix(mut h, std.text.join(e.paths, "\n"))
+        mix(mut h, if e.is_error { "1" } else { "0" })
+        mix(mut h, e.call_id)
+        mix(mut h, e.text)
+    }
+    h.finish()
+}
+
+fn mix(mut h: std.hash.Xxh64, s: str) {
+    h.update(std.bytes.of_str(s).view_of())
+    h.update([0u8])
+}

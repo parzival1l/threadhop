@@ -1,0 +1,160 @@
+namespace threadhop.tools
+
+// Argument types and helpers shared by `find`, `outline` and `read`.
+
+/// An event kind as tools take it.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum KindArg { Prompt, Reply, Thinking, ToolCall, ToolResult }
+
+pub fn KindArg.kind(k: KindArg) -> threadhop.model.Kind {
+    match k {
+        .Prompt => .Prompt,
+        .Reply => .Reply,
+        .Thinking => .Thinking,
+        .ToolCall => .ToolCall,
+        .ToolResult => .ToolResult,
+    }
+}
+
+/// A harness as tools take it.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum HarnessArg { Claude, Codex, Opencode, Antigravity }
+
+pub fn HarnessArg.name(h: HarnessArg) -> str {
+    match h {
+        .Claude => "claude",
+        .Codex => "codex",
+        .Opencode => "opencode",
+        .Antigravity => "antigravity",
+    }
+}
+
+/// Search depth. shallow: main-agent sessions only. deep: also every subagent session they spawned.
+@derive(Copy, Eq, Show, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum DepthArg {
+    /// Main-agent sessions only.
+    Shallow,
+    /// Main-agent sessions and every subagent session they spawned.
+    Deep,
+}
+
+pub fn DepthArg.name(d: DepthArg) -> str { if d == .Deep { "deep" } else { "shallow" } }
+
+/// `depth` decodes from any JSON value: "shallow" or "deep" (any case), anything else is
+/// shallow (clamped, not rejected; `depth_note` tells the caller).
+impl std.Json for DepthArg {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.name().to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { DepthArg.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        if v.as_str() is .Some(s) && std.text.ascii_lower_str(s.trim()) == "deep" { .Deep } else { .Shallow }
+    }
+    fn absent() -> Self fails { std.json.Bad } { .Shallow }
+}
+
+/// A note for a `depth` argument in `args` (a JSON object) that is neither "shallow" nor
+/// "deep", or "" when it is one of them or absent.
+pub fn depth_note(args: str) -> str {
+    // Malformed arguments get their error from the decoder.
+    let v = std.json.Value.parse(args) catch { std.json.Bad { .. } => { return "" } }
+    let d = v.get_view("depth") ?? { return "" }
+    if d.as_str() is .Some(s) {
+        let t = std.text.ascii_lower_str(s.trim())
+        if t == "deep" || t == "shallow" { return "" }
+    }
+    "depth ${threadhop.model.clip(d.encode(), 40)} is not shallow or deep; searched shallow (main-agent sessions only)."
+}
+
+/// `[a,b]` as tools print a kind list.
+pub fn kinds_text(ks: [threadhop.model.Kind]) -> str {
+    let names: Vec<str> = []
+    for k in ks { names.push(k.name()) }
+    "[${std.text.join(names, ",")}]"
+}
+
+/// A parameter value as it appears in a printed call: quoted when it holds spaces or quotes.
+pub fn param(name: str, v: str) -> str {
+    if v.contains(" ") || v.contains("\"") || v.contains("\n") || v.is_empty() {
+        return " ${name}=${std.json.encode<str>(v)}"
+    }
+    " ${name}=${v}"
+}
+
+/// `812 B`, `4.2 KB`.
+pub fn size_text(n: u64) -> str {
+    if n < 1000 { return "${n} B" }
+    if n < 1_000_000 { return "${n / 1000}.${(n % 1000) / 100} KB" }
+    "${n / 1_000_000}.${(n % 1_000_000) / 100_000} MB"
+}
+
+/// Most bytes of a tool name in a label, so a hostile or broken transcript cannot push
+/// an event's line past any tool's line limit.
+pub const TOOL_NAME_MAX: u64 = 100
+
+/// `tool_result Bash ✗`: the kind, the tool and, for results, the outcome.
+pub fn kind_label(e: threadhop.model.Event) -> str {
+    let s = e.kind.name()
+    if !e.tool.is_empty() { s.push(" ${threadhop.model.clip(threadhop.model.first_line(e.tool), TOOL_NAME_MAX)}") }
+    if e.kind == .ToolResult { s.push(if e.is_error { " ✗" } else { " ✓" }) }
+    s
+}
+
+/// The first non-blank line of `s`, trimmed.
+pub fn first_text_line(s: str) -> str {
+    for l in s.lines() {
+        let t = l.trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+/// What a turn, range, span or event address covers, checked against the session:
+/// from event `n` of `turn` through the end of turn `to`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub turn: u64
+    pub n: u64
+    pub to: u64
+}
+
+/// Checks that the target exists. A range end past the last turn is clamped to it; a turn,
+/// event or range start that does not exist fails naming the nearest valid address.
+pub fn check_target(mut ix: threadhop.index.Index, s: threadhop.model.Session, short: str, t: threadhop.model.Target) -> Span needs { std.sys.Fs } fails { bsqlite.Error, threadhop.model.AddressError } {
+    if t is .Session { return Span { turn: 1, n: 1, to: s.turn_count } }
+    let (turn, n, to): (u64, u64, u64) = match t {
+        .Session => (1, 1, s.turn_count),
+        .Turns { from, to } => (from, 1, to),
+        .Event { turn, n, .. } => (turn, n, turn),
+        .Span { turn, n, to } => (turn, n, to),
+    }
+    if s.turn_count == 0 { fail threadhop.model.AddressError { message: "session ${short} has no turns yet" } }
+    if turn > s.turn_count {
+        fail threadhop.model.AddressError { message: "${short}/t${turn} does not exist: the session has ${s.turn_count} turns; nearest: ${short}/t${s.turn_count}" }
+    }
+    if n > 1 {
+        let count = ix.event_count(s.id, turn)?
+        if n > count {
+            fail threadhop.model.AddressError { message: "${short}/t${turn}.e${n} does not exist: turn ${turn} has ${count} events; nearest: ${short}/t${turn}.e${count}" }
+        }
+    }
+    Span { turn, n, to: std.num.min(to, s.turn_count) }
+}
+
+/// Resolves an address string to its session, short session address and checked span.
+pub struct Resolved {
+    pub address: threadhop.model.Address
+    pub session: threadhop.model.Session
+    pub short: str
+    pub span: Span
+}
+
+pub fn resolve(mut ix: threadhop.index.Index, input: str) -> Resolved needs { std.sys.Fs } fails { bsqlite.Error, threadhop.model.AddressError } {
+    let address = threadhop.model.Address.parse(input)?
+    let session = ix.resolve_session(address.session)?
+    let short = ix.short_id(session.id)?
+    let span = check_target(mut ix, session, short, address.target)?
+    Resolved { address, session, short, span }
+}

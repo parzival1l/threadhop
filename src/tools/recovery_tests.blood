@@ -1,0 +1,107 @@
+namespace threadhop.tools
+
+// Regression tests for the robustness report, the index and the server: a source found under a
+// new path, a cache lost while the server runs, a cache another connection holds.
+// Helpers (Conv, corpus, call, addrs, ...) come from common_tests.blood.
+
+fn event_count(mut ix: threadhop.index.Index, sid: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    ix.count("SELECT count(*) FROM events WHERE session_id = '${sid}'")?
+}
+
+test "a source found under a new path replaces its session instead of duplicating it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-dup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let events = event_count(mut ix, S1)?
+        let events2 = event_count(mut ix, S2)?
+        assert events == 7
+        // Moved to another project directory (Claude Code names a session by its file).
+        std.sys.Fs.make_dir_all("${projects(home)}/-home-dev-moved")?
+        let moved = "${projects(home)}/-home-dev-moved/${S1}.jsonl"
+        std.sys.Fs.rename("${projects(home)}/-home-dev-x/${S1}.jsonl", moved)?
+        let _ = ix.refresh(roots(home))?
+        assert event_count(mut ix, S1)? == events
+        assert call(mut ix, "outline", "{\"address\":\"aaaa0001\"}", home)?.text.contains("  2 turns  ")
+        // The same root spelled differently: trailing slash, `..`, through a symlink.
+        std.sys.Fs.symlink(home, "${home}-link")?
+        defer { let _ = try std.sys.Fs.remove("${home}-link") }
+        for root in ["${projects(home)}/", "${home}/.claude/../.claude/projects", "${home}-link/.claude/projects"] {
+            let _ = ix.refresh(threadhop.index.Roots { claude: root.clone() })?
+            assert event_count(mut ix, S1)? == events
+            assert event_count(mut ix, S2)? == events2
+        }
+        // A copy takes the session over; when the original grows again, the session holds
+        // all of the original, not just its new lines.
+        std.sys.write_text("${projects(home)}/-home-dev-x/${S1}.jsonl", std.sys.Fs.read_text(moved)?)?
+        let _ = ix.refresh(roots(home))?
+        assert event_count(mut ix, S1)? == events
+        let c = Conv { sid: S1, cwd: "/home/dev/web", k: 100 }
+        c.prompt("2026-05-02T10:00:00Z", "one more turn")
+        append_file(moved, c.text())?
+        let _ = ix.refresh(roots(home))?
+        assert event_count(mut ix, S1)? == events + 1
+        assert call(mut ix, "outline", "{\"address\":\"aaaa0001\"}", home)?.text.contains("  3 turns  ")
+    }
+}
+
+fn remove_cache_files(path: str) needs { std.sys.Fs } {
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = try std.sys.Fs.remove("${path}${suffix}") }
+}
+
+test "server: a cache deleted or corrupted under it is rebuilt on the next call" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-lostcache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let srv = threadhop.server.Server.new(cache(home), roots(home))
+        defer threadhop.server.Server.close(move srv)
+        let q = "{\"query\":\"gamma\"}"
+        assert addrs(srv.call("find", q, NOW, home).text).len() == 3
+        remove_cache_files(cache(home))
+        let after_delete = srv.call("find", q, NOW + 2_000_000_000, home)
+        assert !after_delete.is_error
+        assert addrs(after_delete.text).len() == 3
+        assert (try std.sys.Fs.stat(cache(home))).is_ok()
+        // Garbage over the header.
+        let fd = std.sys.Fs.open(cache(home), .ReadWrite)?
+        let wrote = try std.sys.Fs.write_at(fd, 0, std.bytes.of_str(rep("garbage!", 64)).view_of())
+        std.sys.Fs.close_quiet(move fd)
+        assert wrote.is_ok()
+        let after_corrupt = srv.call("find", q, NOW + 4_000_000_000, home)
+        assert !after_corrupt.is_error
+        assert addrs(after_corrupt.text).len() == 3
+    }
+}
+
+test "server: a cache another connection holds busy is waited for, never called unreadable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-busy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let srv = threadhop.server.Server.new(cache(home), roots(home))
+        defer threadhop.server.Server.close(move srv)
+        assert addrs(srv.call("find", "{\"query\":\"gamma\"}", NOW, home).text).len() == 3
+        // Another connection reads inside a transaction while a source grows.
+        let other = bsqlite.Database.open(cache(home))?
+        defer bsqlite.Database.close(move other)
+        let _ = other.exec("BEGIN")?
+        let _ = other.query("SELECT count(*) FROM events")?
+        let c = Conv { sid: S2, cwd: "/home/dev/api", k: 100 }
+        c.prompt("2026-05-31T09:00:00Z", "a zebra appears")
+        append_file("${projects(home)}/-home-dev-x/${S2}.jsonl", c.text())?
+        let during = srv.call("find", "{\"query\":\"zebra\"}", NOW + 2_000_000_000, home)
+        assert !during.is_error
+        assert !during.text.contains("unreadable")
+        assert !during.text.contains("Busy")
+        let _ = other.exec("COMMIT")?
+        let after = srv.call("find", "{\"query\":\"zebra\"}", NOW + 4_000_000_000, home)
+        assert addrs(after.text) == ["bbbb0002/t2.e1"]
+        assert !after.text.contains("Note:")
+    }
+}

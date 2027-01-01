@@ -1,0 +1,640 @@
+namespace threadhop.ui
+
+// The view model of the desktop browser: what is loaded, what is selected, which pane has
+// the keyboard, and the filters. It is pure: `update` changes the state and queues `Req`s,
+// and `threadhop.ui.Store` carries those out against the index and hands the rows back
+// through `set_sessions`, `set_turns`, `set_events` and `set_hits`. Rows that arrive for a
+// selection the user has already left are dropped.
+
+/// The pane that has the keyboard. `Turns` is the turn navigator inside the transcript pane
+/// and exists only while it is shown; `Results` is the search modal, only while it is open.
+@derive(Copy, Eq, Show)
+pub enum Pane { Sessions, Turns, Events, Results }
+
+/// How recently a session was written, shown as the TUI's status icon: `◐` working (the last
+/// two minutes), `●` active (the last fifteen), `○` idle. The index does not know which agent
+/// processes run, so recency stands in for the TUI's `ps`/`lsof` check.
+@derive(Copy, Eq, Show)
+pub enum Activity { Working, Active, Idle }
+
+pub fn activity(updated_at: str, now_ns: i64) -> Activity {
+    if updated_at.is_empty() || now_ns == 0 { return .Idle }
+    let t = std.time.parse_rfc3339(updated_at) catch { std.Malformed { .. } => { return .Idle } }
+    let secs = (now_ns - t.ns) / 1_000_000_000
+    if secs < 120 { return .Working }
+    if secs < 900 { return .Active }
+    .Idle
+}
+
+pub fn Activity.icon(a: Activity) -> str {
+    match a {
+        .Working => "◐",
+        .Active => "●",
+        .Idle => "○",
+    }
+}
+
+/// One session in the list.
+pub struct SessionRow {
+    pub id: str
+    /// The session address: the shortest unique ID prefix.
+    pub short: str
+    pub harness: str
+    pub cwd: str
+    /// The last path component of `cwd`.
+    pub project: str
+    /// The session title, or its first prompt's first line.
+    pub title: str
+    pub updated_at: str
+    pub turns: u64
+    /// A subagent's parent session address ("" for a main session).
+    pub parent: str = ""
+}
+
+/// One turn of the selected session: its stored outline line.
+pub struct TurnRow {
+    pub n: u64
+    pub started_at: str
+    pub line: str
+}
+
+/// One event of the selected turn.
+pub struct EventRow {
+    pub turn: u64
+    pub n: u64
+    pub kind: threadhop.model.Kind
+    pub ts: str
+    pub tool: str
+    pub is_error: bool
+    pub text: str
+    /// The subagent session this tool call spawned ("" when none) and how it is shown:
+    /// `→ sub 9f8e7d6c  "review the diff"  4 turns`.
+    pub child: str = ""
+    pub child_label: str = ""
+}
+
+/// One search hit.
+pub struct HitRow {
+    pub session: str
+    pub short: str
+    pub turn: u64
+    pub n: u64
+    /// `tool_result Bash ✗`, as `find` prints it.
+    pub label: str
+    pub harness: str
+    pub ts: str
+    pub project: str
+    pub snippet: str
+    /// The parent session's short address for a hit in a subagent session ("" otherwise).
+    pub parent: str = ""
+}
+
+/// I/O the view model asks for.
+@derive(Eq, Show)
+pub enum Req {
+    /// Reload the session list.
+    Sessions
+    Turns { session: str }
+    Events { session: str, turn: u64 }
+    Search { query: str }
+    /// Put this text on the clipboard.
+    Copy { text: str }
+    /// Bring the index up to date with the history on disk, then reload what is shown.
+    Refresh
+}
+
+/// Where a search hit asked to go, kept until the rows it needs arrive.
+pub struct Jump {
+    pub session: str
+    pub turn: u64
+    pub n: u64
+}
+
+/// The kinds the event pane can show, in chip order.
+pub const KINDS: [threadhop.model.Kind; 5] = [.Prompt, .Reply, .Thinking, .ToolCall, .ToolResult]
+
+pub fn kind_ix(k: threadhop.model.Kind) -> u64 {
+    match k {
+        .Prompt => 0,
+        .Reply => 1,
+        .Thinking => 2,
+        .ToolCall => 3,
+        .ToolResult => 4,
+    }
+}
+
+pub struct State {
+    pub sessions: Vec<SessionRow> = []
+    /// Indexes into `sessions` that pass `filter`, newest first.
+    pub shown: Vec<u64> = []
+    /// Index into `shown`.
+    pub sel_session: u64 = 0
+    /// Session list filter: words that must all appear in the harness, project, path or title.
+    pub filter: str = ""
+
+    /// The session `turns` belong to ("" before any load).
+    pub turns_of: str = ""
+    pub turns: Vec<TurnRow> = []
+    pub sel_turn: u64 = 0
+
+    /// The session and turn `events` belong to.
+    pub events_of: str = ""
+    pub events_turn: u64 = 0
+    pub events: Vec<EventRow> = []
+    /// Indexes into `events` that pass the kind and tool filters.
+    pub visible: Vec<u64> = []
+    /// Index into `visible`.
+    pub sel_event: u64 = 0
+    pub kinds: [bool; 5] = [true, true, true, true, true]
+    /// Tool name filter, case-insensitive substring; applies to tool calls and results.
+    pub tool: str = ""
+    /// Event numbers of the current turn whose text is expanded.
+    pub expanded: Vec<u64> = []
+
+    pub query: str = ""
+    /// The query `hits` answer.
+    pub hits_for: str = ""
+    pub hits: Vec<HitRow> = []
+    pub sel_hit: u64 = 0
+    /// The search modal is open.
+    pub search_open: bool = false
+    /// The `?` overlay is open.
+    pub help_open: bool = false
+    /// The turn navigator column is shown inside the transcript pane.
+    pub outline_open: bool = true
+    /// Search depth is deep: the session list and search cover subagent sessions too
+    /// (shallow, main-agent sessions only, by default).
+    pub deep: bool = false
+    /// OpenCode light instead of dark.
+    pub light: bool = false
+    /// Room the native title bar takes at the top and, for the traffic lights, on the left
+    /// (macOS with a transparent title bar; 0 elsewhere and in full screen).
+    pub chrome_top: f32 = 0.0
+    pub chrome_left: f32 = 0.0
+
+    pub focus: Pane = .Sessions
+    /// The pane to return to when the search modal closes.
+    pub back: Pane = .Sessions
+    pub jump: Option<Jump> = .None
+    /// One line for the status bar: the last copy, error or count.
+    pub status: str = ""
+    /// Lines about the index (read-only, skipped sources).
+    pub notes: Vec<str> = []
+    pub loaded: bool = false
+    pub now_ns: i64 = 0
+    pub home: str = ""
+    /// Requests for the store, oldest first.
+    pub pending: Vec<Req> = []
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+/// Whether every word of `filter` appears, case-insensitively, in the session's harness,
+/// project path or title.
+pub fn session_matches(r: SessionRow, filter: str) -> bool {
+    let hay = std.text.ascii_lower_str("${r.harness} ${r.cwd} ${r.title} ${r.short}")
+    for w in filter.split(" ") {
+        let t = w.trim()
+        if t.is_empty() { continue }
+        if !hay.contains(std.text.ascii_lower_str(t)) { return false }
+    }
+    true
+}
+
+/// Whether the kind and tool filters let an event through. The tool filter only narrows
+/// tool calls and results; prompts, replies and thinking pass it.
+pub fn event_passes(e: EventRow, kinds: [bool; 5], tool: str) -> bool {
+    if !kinds[kind_ix(e.kind)] { return false }
+    let t = tool.trim()
+    if t.is_empty() { return true }
+    if e.kind != .ToolCall && e.kind != .ToolResult { return true }
+    std.text.ascii_lower_str(e.tool).contains(std.text.ascii_lower_str(t))
+}
+
+/// The first row to draw so that row `sel` of `n` sits in the middle of `cap` rows.
+pub fn window_top(sel: u64, n: u64, cap: u64) -> u64 {
+    if cap == 0 || n <= cap { return 0 }
+    let half = cap / 2
+    let top = if sel > half { sel - half } else { 0 }
+    std.num.min(top, n - cap)
+}
+
+fn step(sel: u64, n: u64, delta: i64) -> u64 {
+    if n == 0 { return 0 }
+    if delta < 0 {
+        let d = (0 - delta).to_u64()
+        return if d > sel { 0 } else { sel - d }
+    }
+    std.num.min(sel + delta.to_u64(), n - 1)
+}
+
+fn clamp_sel(sel: u64, n: u64) -> u64 { if n == 0 { 0 } else { std.num.min(sel, n - 1) } }
+
+// ---------------------------------------------------------------------------
+// Reading the state
+// ---------------------------------------------------------------------------
+
+pub fn State.session(s: State) -> Option<SessionRow> {
+    if s.sel_session >= s.shown.len() { return .None }
+    .Some(s.sessions[s.shown[s.sel_session]].clone())
+}
+
+pub fn State.session_id(s: State) -> str {
+    if s.session() is .Some(r) { r.id.clone() } else { "" }
+}
+
+pub fn State.session_short(s: State) -> str {
+    if s.session() is .Some(r) { r.short.clone() } else { "" }
+}
+
+pub fn State.turn_n(s: State) -> u64 {
+    if s.sel_turn < s.turns.len() { s.turns[s.sel_turn].n } else { 0 }
+}
+
+pub fn State.event(s: State) -> Option<EventRow> {
+    if s.sel_event >= s.visible.len() { return .None }
+    .Some(s.events[s.visible[s.sel_event]].clone())
+}
+
+pub fn State.is_expanded(s: State, n: u64) -> bool { s.expanded.contains(n) }
+
+/// The address the focused pane's selection has, or "" when nothing is selected.
+pub fn State.address(s: State) -> str {
+    match s.focus {
+        .Sessions => s.session_short(),
+        .Turns => if s.turns.is_empty() || s.session_short().is_empty() { "" } else { threadhop.model.turn_address(s.session_short(), s.turn_n()) },
+        .Events => if s.event() is .Some(e) { threadhop.model.event_address(s.session_short(), e.turn, e.n) } else { "" },
+        .Results => if s.sel_hit < s.hits.len() { let h = s.hits[s.sel_hit].clone(); threadhop.model.event_address(h.short, h.turn, h.n) } else { "" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Changing the selection
+// ---------------------------------------------------------------------------
+
+fn State.refilter(mut s: State) {
+    let keep = s.session_id()
+    s.refilter_keeping(keep)
+}
+
+/// Recomputes `shown`, selecting session `keep` when it passes the filter.
+fn State.refilter_keeping(mut s: State, keep: str) {
+    s.shown = []
+    for i in 0..s.sessions.len() {
+        if session_matches(s.sessions[i], s.filter) { s.shown.push(i) }
+    }
+    s.sel_session = 0
+    for j in 0..s.shown.len() {
+        if s.sessions[s.shown[j]].id == keep { s.sel_session = j }
+    }
+}
+
+/// Recomputes `visible`, keeping the selected event when it still passes.
+fn State.revisible(mut s: State) {
+    let keep: u64 = if s.event() is .Some(e) { e.n } else { 0 }
+    s.visible = []
+    for i in 0..s.events.len() {
+        if event_passes(s.events[i], s.kinds, s.tool) { s.visible.push(i) }
+    }
+    s.sel_event = 0
+    for j in 0..s.visible.len() {
+        if s.events[s.visible[j]].n <= keep { s.sel_event = j }
+    }
+}
+
+/// Asks for the selected session's turns when they are not the ones loaded.
+fn State.load_session(mut s: State) {
+    let id = s.session_id()
+    if id.is_empty() {
+        s.turns_of = ""
+        s.turns = []
+        s.events_of = ""
+        s.events = []
+        s.visible = []
+        return
+    }
+    if id != s.turns_of { s.pending.push(.Turns { session: id }) }
+}
+
+/// Asks for the selected turn's events when they are not the ones loaded.
+fn State.load_turn(mut s: State) {
+    let id = s.turns_of.clone()
+    let n = s.turn_n()
+    if id.is_empty() || n == 0 { return }
+    if id != s.events_of || n != s.events_turn { s.pending.push(.Events { session: id, turn: n }) }
+}
+
+pub fn State.select_session(mut s: State, i: u64) {
+    s.sel_session = clamp_sel(i, s.shown.len())
+    s.load_session()
+}
+
+pub fn State.select_turn(mut s: State, i: u64) {
+    s.sel_turn = clamp_sel(i, s.turns.len())
+    s.load_turn()
+}
+
+pub fn State.select_event(mut s: State, i: u64) { s.sel_event = clamp_sel(i, s.visible.len()) }
+
+pub fn State.select_hit(mut s: State, i: u64) { s.sel_hit = clamp_sel(i, s.hits.len()) }
+
+pub fn State.set_filter(mut s: State, f: str) {
+    s.filter = f.clone()
+    s.refilter()
+    s.load_session()
+}
+
+pub fn State.set_tool(mut s: State, t: str) {
+    s.tool = t.clone()
+    s.revisible()
+}
+
+pub fn State.toggle_kind(mut s: State, i: u64) {
+    if i >= 5 { return }
+    s.kinds[i] = !s.kinds[i]
+    s.revisible()
+}
+
+pub fn State.all_kinds(mut s: State) {
+    s.kinds = [true, true, true, true, true]
+    s.tool = ""
+    s.revisible()
+}
+
+pub fn State.toggle_expand(mut s: State) {
+    let .Some(e) = s.event() else { return }
+    let kept: Vec<u64> = []
+    let was = false
+    for n in s.expanded { if n == e.n { was = true } else { kept.push(n) } }
+    if !was { kept.push(e.n) }
+    s.expanded = kept
+}
+
+/// Moves the focused pane's selection by `delta` rows.
+pub fn State.move_by(mut s: State, delta: i64) {
+    match s.focus {
+        .Sessions => s.select_session(step(s.sel_session, s.shown.len(), delta)),
+        .Turns => s.select_turn(step(s.sel_turn, s.turns.len(), delta)),
+        .Events => s.select_event(step(s.sel_event, s.visible.len(), delta)),
+        .Results => s.select_hit(step(s.sel_hit, s.hits.len(), delta)),
+    }
+}
+
+/// Moves the focused pane's selection to its first (`last` false) or last row.
+pub fn State.move_end(mut s: State, last: bool) {
+    let big: i64 = 1_000_000_000
+    s.move_by(if last { big } else { 0 - big })
+}
+
+pub fn State.focus_pane(mut s: State, p: Pane) {
+    if p == .Results && !s.search_open { return }
+    if p == .Turns && !s.outline_open { s.focus = .Events; return }
+    s.focus = p
+}
+
+/// Tab order: sessions, the turn navigator when shown, the transcript. The search modal keeps
+/// the keyboard while open, so it is not in the order.
+pub fn State.focus_next(mut s: State, back: bool) {
+    if s.focus == .Results { return }
+    let order: Vec<Pane> = [.Sessions]
+    if s.outline_open { order.push(.Turns) }
+    order.push(.Events)
+    let at: u64 = 0
+    for i in 0..order.len() { if order[i] == s.focus { at = i } }
+    let n = order.len()
+    s.focus = order[if back { (at + n - 1) % n } else { (at + 1) % n }]
+}
+
+/// Left and right move between the session list, the turn navigator and the transcript.
+pub fn State.focus_side(mut s: State, right: bool) {
+    let p: Pane = match s.focus {
+        .Sessions => if !right { .Sessions } else if s.outline_open { .Turns } else { .Events },
+        .Turns => if right { .Events } else { .Sessions },
+        .Events => if right { .Events } else if s.outline_open { .Turns } else { .Sessions },
+        .Results => .Results,
+    }
+    s.focus = p
+}
+
+/// Shows or hides the turn navigator; hiding it moves its focus to the transcript.
+pub fn State.toggle_outline(mut s: State) {
+    s.outline_open = !s.outline_open
+    if !s.outline_open && s.focus == .Turns { s.focus = .Events }
+}
+
+/// "shallow" or "deep".
+pub fn State.depth(s: State) -> str { if s.deep { "deep" } else { "shallow" } }
+
+/// Switches search depth: deep lists and searches subagent sessions too. An open search
+/// with hits runs again at the new depth.
+pub fn State.toggle_depth(mut s: State) {
+    s.deep = !s.deep
+    s.status = "Search depth: ${s.depth()}"
+    s.pending.push(.Sessions)
+    if s.search_open && !s.hits_for.is_empty() { s.pending.push(.Search { query: s.hits_for.clone() }) }
+}
+
+/// Opens the subagent session the selected tool call spawned; false when it spawned none.
+/// A subagent hidden by a shallow depth switches the depth to deep first.
+pub fn State.open_child(mut s: State) -> bool {
+    let .Some(e) = s.event() else { return false }
+    if e.child.is_empty() { return false }
+    s.jump = .Some(Jump { session: e.child.clone(), turn: 1, n: 1 })
+    s.focus = .Events
+    if s.find_shown(e.child) is .None && !s.deep {
+        s.deep = true
+        s.pending.push(.Sessions)
+    } else {
+        s.goto_session(e.child)
+    }
+    true
+}
+
+/// Moves to the previous (`delta` < 0) or next turn from anywhere.
+pub fn State.step_turn(mut s: State, delta: i64) { s.select_turn(step(s.sel_turn, s.turns.len(), delta)) }
+
+/// The command scope the footer describes.
+pub fn State.scope(s: State) -> Scope {
+    if s.help_open { return .Help }
+    match s.focus {
+        .Sessions => .Sessions,
+        .Turns => .Turns,
+        .Events => .Transcript,
+        .Results => .Search,
+    }
+}
+
+pub fn State.open_help(mut s: State) { s.help_open = true }
+
+pub fn State.close_help(mut s: State) { s.help_open = false }
+
+/// Opens the search modal over the panes with the last query and hits.
+pub fn State.open_search(mut s: State) {
+    if !s.search_open && s.focus != .Results { s.back = s.focus }
+    s.search_open = true
+    s.help_open = false
+    s.focus = .Results
+}
+
+/// A new query in the search field: searched as typed while the modal is open.
+pub fn State.set_query(mut s: State, q: str) {
+    s.query = q.clone()
+    if !s.search_open { return }
+    let t = q.trim()
+    if t.is_empty() { s.hits = []; s.hits_for = ""; s.sel_hit = 0; return }
+    let (words, _) = threadhop.tools.find.parse_query(t)
+    if !words.is_empty() { s.pending.push(.Search { query: t }) }
+}
+
+pub fn State.copy_address(mut s: State) {
+    let a = s.address()
+    if a.is_empty() { s.status = "Nothing selected to copy"; return }
+    s.pending.push(.Copy { text: a })
+}
+
+pub fn State.run_search(mut s: State) {
+    let q = s.query.trim()
+    if q.is_empty() { return }
+    s.pending.push(.Search { query: q })
+}
+
+pub fn State.close_search(mut s: State) {
+    if s.focus == .Results { s.focus = s.back }
+    s.search_open = false
+}
+
+/// Opens the selected hit: selects its session (clearing a filter that hides it), then its
+/// turn and event once their rows arrive.
+pub fn State.open_hit(mut s: State) {
+    if s.sel_hit >= s.hits.len() { return }
+    let h = s.hits[s.sel_hit].clone()
+    s.search_open = false
+    s.focus = .Events
+    s.jump = .Some(Jump { session: h.session.clone(), turn: h.turn, n: h.n })
+    s.goto_session(h.session)
+}
+
+fn State.find_shown(s: State, id: str) -> Option<u64> {
+    for j in 0..s.shown.len() { if s.sessions[s.shown[j]].id == id { return .Some(j) } }
+    .None
+}
+
+fn State.goto_session(mut s: State, id: str) {
+    if s.find_shown(id) is .None && !s.filter.is_empty() {
+        s.filter = ""
+        s.refilter()
+    }
+    match s.find_shown(id) {
+        .Some(j) => {
+            s.sel_session = j
+            if s.turns_of == id { s.land_turn() } else { s.pending.push(.Turns { session: id.clone() }) }
+        }
+        .None => { s.status = "That session is not in the list; press r to refresh"; s.jump = .None }
+    }
+}
+
+/// With the jump's session's turns loaded, selects its turn.
+fn State.land_turn(mut s: State) {
+    let .Some(j) = s.jump.clone() else { return }
+    for i in 0..s.turns.len() { if s.turns[i].n == j.turn { s.sel_turn = i } }
+    if s.events_of == j.session && s.events_turn == j.turn { s.land_event() } else { s.load_turn() }
+}
+
+/// With the jump's turn's events loaded, selects its event, showing its kind if hidden.
+fn State.land_event(mut s: State) {
+    let .Some(j) = s.jump.clone() else { return }
+    s.jump = .None
+    for i in 0..s.events.len() {
+        let e = s.events[i].clone()
+        if e.n == j.n {
+            if !event_passes(e, s.kinds, s.tool) {
+                s.kinds[kind_ix(e.kind)] = true
+                if !event_passes(e, s.kinds, s.tool) { s.tool = "" }
+                s.revisible()
+            }
+            for v in 0..s.visible.len() { if s.visible[v] == i { s.sel_event = v } }
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rows from the store
+// ---------------------------------------------------------------------------
+
+/// A new session list, newest first. Keeps the selected session when it is still listed.
+pub fn State.set_sessions(mut s: State, move rows: Vec<SessionRow>) {
+    let had = s.loaded
+    let keep = s.session_id()
+    s.loaded = true
+    s.sessions = move rows
+    s.refilter_keeping(keep)
+    if !had { s.sel_session = 0 }
+    if s.jump is .Some(j) {
+        let id = j.session.clone()
+        s.goto_session(id)
+        return
+    }
+    if s.turns_of != s.session_id() {
+        s.load_session()
+    } else if !s.turns_of.is_empty() {
+        // The same session may have grown: reload its turns.
+        s.pending.push(.Turns { session: s.turns_of.clone() })
+    }
+}
+
+/// The turns of `session`. Selects the newest turn, or the same turn after a reload.
+pub fn State.set_turns(mut s: State, session: str, move rows: Vec<TurnRow>) {
+    if session != s.session_id() { return }
+    let same = s.turns_of == session
+    let keep = s.turn_n()
+    s.turns_of = session.clone()
+    s.turns = move rows
+    s.sel_turn = if s.turns.is_empty() { 0 } else { s.turns.len() - 1 }
+    if same && keep > 0 {
+        for i in 0..s.turns.len() { if s.turns[i].n == keep { s.sel_turn = i } }
+    }
+    if s.jump is .Some(j) && j.session == session {
+        s.land_turn()
+        return
+    }
+    if same && s.events_of == session && s.events_turn == s.turn_n() {
+        // Reload: the turn may have new events.
+        s.pending.push(.Events { session: session.clone(), turn: s.turn_n() })
+    } else {
+        s.load_turn()
+    }
+}
+
+/// The events of one turn.
+pub fn State.set_events(mut s: State, session: str, turn: u64, move rows: Vec<EventRow>) {
+    if session != s.turns_of || turn != s.turn_n() { return }
+    let same = s.events_of == session && s.events_turn == turn
+    s.events_of = session.clone()
+    s.events_turn = turn
+    s.events = move rows
+    if !same {
+        s.expanded = []
+        s.sel_event = 0
+        s.visible = []
+    }
+    s.revisible()
+    if s.jump is .Some(j) && j.session == session && j.turn == turn { s.land_event() }
+}
+
+/// Search hits for `query`, best first. Opens the search modal.
+pub fn State.set_hits(mut s: State, query: str, move rows: Vec<HitRow>) {
+    s.hits_for = query.clone()
+    s.hits = move rows
+    s.sel_hit = 0
+    s.open_search()
+    let n = s.hits.len()
+    s.status = if n == 0 { "No hits for \"${query}\"" } else { "${n} ${if n == 1 { "hit" } else { "hits" }} for \"${query}\"" }
+}
+
+/// Takes the queued requests.
+pub fn State.take_pending(mut s: State) -> Vec<Req> {
+    std.mem.replace(mut s.pending, [])
+}

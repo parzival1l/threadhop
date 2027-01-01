@@ -1,0 +1,166 @@
+namespace threadhop.adapters
+
+// ADAPTER INTERFACE
+//
+// A harness adapter is a namespace `threadhop.adapters.<harness>` with two functions:
+//
+//   pub fn discover(root: str) -> Vec<str> needs { std.sys.Fs }
+//       Every source path under `root` (a JSONL file, or a database file). Missing root: [].
+//   pub fn read(src: Source) -> Batch needs { std.sys.Fs } fails { std.sys.IoError }
+//       Reads what is new in `src` since `src.cursor` and returns it as a Batch.
+//
+// Wire a new adapter with one arm in `threadhop.index.read_source` and one in
+// `threadhop.index.discover`. The index owns everything else: stat-based freshness
+// (size, mtime, inode), reindexing a shrunk or replaced source from cursor 0 with
+// state "", turn and event numbering, tool names on results, outline lines and FTS.
+//
+// Rules for `read`:
+// - Never write anything. Read at most up to `src.size` bytes for files.
+// - `cursor` is yours: a byte offset for JSONL (stop after the last complete line, see
+//   `read_lines`, so a partial last line waits), or any increasing number for a DB.
+// - `state` is an opaque string the index stores and hands back on the next read.
+// - Emit events in order. A `Prompt` opens a new turn; events before a session's first
+//   prompt are dropped and counted as skipped.
+// - Subagents are sessions of their own: their `SessionMeta` names the session that spawned
+//   them in `parent` (and the agent's type or name in `agent`) and lists it before their
+//   events, so the index files them as child sessions. A subagent's delegated task is its
+//   first prompt. Whichever source sees the spawning tool call's result lists a `Link` from
+//   that call to the child, so outlines can show the child under it.
+// - `append: true` continues the session's previous event (same kind) with "\n\n" + text,
+//   for streaming chunks that arrive as separate records (they may straddle two reads).
+// - List a `SessionMeta` for every session the batch touches; empty fields keep old values.
+// - `resets` names sessions whose stored events are dropped before this batch applies
+//   (for a source that must re-read a session whose earlier records changed).
+// - Count malformed or unknown records in `skipped`; never fail on them.
+// - Set `more` when you stopped early and the index should call `read` again.
+// - Timestamps are ISO-8601 UTC strings (`2026-01-02T03:04:05.678Z`) or "".
+// - Tool calls: `text` is a one-line abbreviation, "\n", then the input as JSON. Shell
+//   tools abbreviate as "$ <command>". `paths` lists the files the input names.
+// - Tool results: `call_id` is the call's ID; `tool` may stay empty (the index fills it).
+// - A database whose tables match no known layout fails with
+//   `IoKind.Other { code: SCHEMA_UNKNOWN }`; a locked one with `IoKind.WouldBlock`.
+
+/// The `IoKind.Other` code of a source whose schema the adapter does not know.
+pub const SCHEMA_UNKNOWN: i32 = -1001
+
+/// How a refresh names a source it could not read.
+pub fn read_error(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Other { code } => if code == SCHEMA_UNKNOWN { return "schema unknown" },
+        .WouldBlock => return "database locked",
+        _ => (),
+    }
+    "cannot read (${kind})"
+}
+
+/// What the index knows about a source when it asks the adapter to read it.
+pub struct Source {
+    pub path: str
+    /// Current size in bytes from `stat`.
+    pub size: u64
+    pub cursor: u64
+    pub state: str
+}
+
+pub struct SessionMeta {
+    pub id: str
+    pub cwd: str = ""
+    pub title: str = ""
+    pub started_at: str = ""
+    pub updated_at: str = ""
+    /// The ID of the session that spawned this one, for a subagent ("" for a main session).
+    pub parent: str = ""
+    /// A subagent's type, role or name when the format stores one.
+    pub agent: str = ""
+}
+
+/// A subagent spawned by a tool call: `call_id` is the call's ID in session `parent`.
+pub struct Link {
+    pub child: str
+    pub parent: str
+    pub call_id: str
+    pub agent: str = ""
+}
+
+pub struct NewEvent {
+    pub session: str
+    pub kind: threadhop.model.Kind
+    pub ts: str = ""
+    pub tool: str = ""
+    pub paths: Vec<str> = []
+    pub is_error: bool = false
+    pub call_id: str = ""
+    pub text: str
+    pub append: bool = false
+}
+
+pub struct Batch {
+    pub sessions: Vec<SessionMeta> = []
+    pub events: Vec<NewEvent> = []
+    pub resets: Vec<str> = []
+    pub links: Vec<Link> = []
+    pub cursor: u64
+    pub state: str = ""
+    pub skipped: u64 = 0
+    pub more: bool = false
+}
+
+/// The complete lines of a file from `from` up to `size`, and the offset after the last one.
+pub struct Lines {
+    pub bytes: std.bytes.Bytes
+    pub end: u64
+}
+
+/// Most bytes `read_lines` returns at once, unless one line is longer.
+pub const READ_CHUNK: u64 = 16 * 1024 * 1024
+
+/// Reads complete lines of `path` in `[from, size)`, at most about `READ_CHUNK` bytes.
+/// A trailing line without "\n" is left out; `end` stops before it so it waits.
+pub fn read_lines(path: str, from: u64, size: u64) -> Lines needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    if size <= from { return Lines { bytes, end: from } }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let want = std.num.min(size - from, READ_CHUNK)
+    let _ = std.sys.Fs.read_at(fd, from, want, mut bytes)?
+    let last = last_newline(bytes.view_of())
+    if last is .None && want < size - from {
+        // One line longer than the chunk: read the rest of the file.
+        bytes.clear()
+        let _ = std.sys.Fs.read_at(fd, from, size - from, mut bytes)?
+    }
+    match last_newline(bytes.view_of()) {
+        .None => { bytes.clear(); Lines { bytes, end: from } }
+        .Some(i) => {
+            let keep = i + 1
+            let out = std.bytes.Bytes.with_capacity(keep)
+            out.push_bytes(bytes.view_of()[0..keep])
+            Lines { bytes: out, end: from + keep }
+        }
+    }
+}
+
+fn last_newline(b: [u8]) -> Option<u64> {
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+/// The file name of `path` without its directory and without `ext` when it ends with it.
+pub fn stem(path: str, ext: str) -> str {
+    let name = basename(path)
+    if ext.len() > 0 && name.ends_with(ext) && name.len() > ext.len() { return name[0..name.len() - ext.len()].clone() }
+    name
+}
+
+/// The last `/`-separated component of `path`.
+pub fn basename(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let i = end
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..end].clone()
+}

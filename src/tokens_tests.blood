@@ -1,0 +1,34 @@
+namespace threadhop.tokens
+
+test "camelCase splits into lowercase parts" {
+    assert extra_tokens("parseByteRange") == "parse byte range"
+    assert extra_tokens("HTTPServerError") == "http server error"
+    assert extra_tokens("utf8Decoder") == "utf8 decoder"
+    assert extra_tokens("getHTTP") == "get http"
+}
+
+test "snake_case adds the joined form only" {
+    // unicode61 already splits on `_`; the joined form lets `parseByteRange` find it.
+    assert extra_tokens("parse_byte_range") == "parsebyterange"
+    assert extra_tokens("__init__") == ""
+    assert extra_tokens("my_camelCase") == "camel case mycamelcase"
+}
+
+test "plain words, paths and punctuation add nothing they do not need" {
+    assert extra_tokens("hello world") == ""
+    assert extra_tokens("ALLCAPS lower Title") == ""
+    // Path separators and dots are split natively; only case changes inside segments add tokens.
+    assert extra_tokens("auth/session.ts") == ""
+    assert extra_tokens("src/ClaudeTranscript.ts:42") == "claude transcript"
+    assert extra_tokens("foo(barBaz, qux_quux);") == "bar baz quxquux"
+}
+
+test "non-ASCII text is kept whole" {
+    assert extra_tokens("naïveCase café") == "naïve case"
+    assert extra_tokens("日本語") == ""
+}
+
+test "index_text keeps the original first" {
+    assert index_text("plain") == "plain"
+    assert index_text("see parseByteRange") == "see parseByteRange\nparse byte range"
+}

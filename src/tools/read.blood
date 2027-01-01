@@ -1,0 +1,237 @@
+namespace threadhop.tools.read
+
+// `read`: the text at an address, filtered by kind, tool and path, within the budget.
+//
+// Each event's text is cut at `max_chars_per_event` bytes with a `[cut: read ADDR@BYTE]`
+// marker that resumes exactly there. A result that runs out of budget stops before the
+// event that did not fit and ends with the read that continues from it (`tN.eM-tB`).
+// A session address reads the most recent whole turns that fit, oldest first.
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct Args {
+    /// SESSION, SESSION/tN, SESSION/tA-B, SESSION/tN.eM, SESSION/tN.eM@BYTE or SESSION/tN.eM-tB.
+    pub address: str
+    /// Kinds to show. Default prompt, reply, tool_call; with tool or path, tool_call and tool_result.
+    pub include: Option<Vec<threadhop.tools.KindArg>> = .None
+    /// Only events of this tool, case-insensitive.
+    pub tool: Option<str> = .None
+    /// Only tool calls naming a path containing this, and their results.
+    pub path: Option<str> = .None
+    /// Bytes of text per event before it is cut, 100-20000 (default 500).
+    pub max_chars_per_event: Option<f64> = .None
+}
+
+pub const DESCRIPTION: str = """
+    Read the text at an address from find or outline: a session (its latest turns), a turn tN, turns tA-B, an event tN.eM, or an event from byte offset tN.eM@BYTE. Tool calls show as one line unless the address names that event. Cut text ends with the exact read to continue. Addresses are shared by find, outline and read.
+    Example:
+      find query="fts rebuild"  -> a1b2c3d4/t12.e7  tool_call Edit  2d  threadhop  db.py: "…"
+      outline address=a1b2c3d4/t12  -> one line per event of turn 12
+      read address=a1b2c3d4/t12 include=[tool_call,tool_result] tool=Bash
+    """
+
+pub const DEFAULT_MAX: u64 = 500
+
+/// Most bytes of a `tool` or `path` filter. Both are repeated in every continuation line,
+/// so a longer one could not fit a result with its continuation.
+pub const FILTER_MAX: u64 = 4096
+
+struct Opts {
+    kinds: Vec<threadhop.model.Kind>
+    tool: str
+    path: str
+    max: u64
+    /// The non-default parameters as they appear in a printed call (` include=[..] tool=X`).
+    params: str
+    /// ` max_chars_per_event=N` when not the default, for cut markers.
+    max_param: str
+}
+
+fn opts_of(a: Args) -> Opts {
+    let max = threadhop.render.clamp(a.max_chars_per_event, 100, 20000, DEFAULT_MAX)
+    let tool = (a.tool ?? "").trim()
+    let path = (a.path ?? "").clone()
+    let kinds: Vec<threadhop.model.Kind> = []
+    let params: str = ""
+    match a.include {
+        .Some(ks) => {
+            for k in ks { if !kinds.contains(k.kind()) { kinds.push(k.kind()) } }
+            params.push(" include=${threadhop.tools.kinds_text(kinds.view_of())}")
+        }
+        .None => {
+            if tool.is_empty() && path.is_empty() { kinds = [.Prompt, .Reply, .ToolCall] } else { kinds = [.ToolCall, .ToolResult] }
+        }
+    }
+    if !tool.is_empty() { params.push(threadhop.tools.param("tool", tool)) }
+    if !path.is_empty() { params.push(threadhop.tools.param("path", path)) }
+    let max_param = if max == DEFAULT_MAX { "" } else { " max_chars_per_event=${max}" }
+    params.push(max_param)
+    Opts { kinds, tool, path, max, params, max_param }
+}
+
+fn path_hit(e: threadhop.model.Event, path: str) -> bool {
+    for p in e.paths { if p.contains(path) { return true } }
+    false
+}
+
+/// The events of `evs` that pass the kind, tool and path filters.
+fn select(evs: [threadhop.model.Event], o: Opts) -> Vec<threadhop.model.Event> {
+    let calls: Set<str> = Set.new()
+    if !o.path.is_empty() {
+        for e in evs { if e.kind == .ToolCall && !e.call_id.is_empty() && path_hit(e, o.path) { calls.insert(e.call_id.clone()) } }
+    }
+    let out: Vec<threadhop.model.Event> = []
+    for e in evs {
+        if !o.kinds.contains(e.kind) { continue }
+        if !o.tool.is_empty() && !std.text.eq_ignore_ascii_case(e.tool, o.tool) { continue }
+        if !o.path.is_empty() {
+            let keep = if e.kind == .ToolCall { path_hit(e, o.path) } else if e.kind == .ToolResult { calls.contains(e.call_id) } else { false }
+            if !keep { continue }
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+/// One event: its address and label, then its text from byte `at`, cut at `max` bytes.
+/// A tool call not named by the address shows only its one-line abbreviation.
+pub fn event_text(e: threadhop.model.Event, short: str, named: bool, at: u64, max: u64, max_param: str) -> str {
+    let addr = threadhop.model.event_address(short, e.turn, e.n)
+    let head = if at > 0 { "${addr}@${at}" } else { addr.clone() }
+    let src = if e.kind == .ToolCall && !named { threadhop.model.first_line(e.text) } else { e.text.clone() }
+    let start = src.floor_char_boundary(std.num.min(at, src.len()))
+    let line = "${head}  ${threadhop.tools.kind_label(e)}  "
+    if src.len() - start <= max {
+        line.push(src[start..src.len()])
+        return line
+    }
+    let end = src.floor_char_boundary(start + max)
+    line.push(src[start..end])
+    line.push(" [cut: read ${addr}@${end}${max_param}]")
+    line
+}
+
+fn lines_of(evs: [threadhop.model.Event], short: str, o: Opts) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in select(evs, o) { out.push(event_text(e, short, false, 0, o.max, o.max_param)) }
+    out
+}
+
+fn bytes_of(lines: [str]) -> u64 {
+    let n: u64 = 0
+    for l in lines { n += l.len() + 1 }
+    n
+}
+
+fn earlier_line(short: str, to: u64, o: Opts) -> str { "Earlier turns: read ${short}/t1-${to}${o.params}" }
+
+pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) -> threadhop.render.Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = threadhop.tools.resolve(mut ix, a.address) catch {
+        threadhop.model.AddressError { message } => { return threadhop.render.error(message) }
+        _ => ?
+    }
+    let long = if (a.tool ?? "").len() > FILTER_MAX { "tool" } else if (a.path ?? "").len() > FILTER_MAX { "path" } else { "" }
+    if !long.is_empty() { return threadhop.render.error("read: ${long} may be at most ${FILTER_MAX} bytes") }
+    let o = opts_of(a)
+    let short = r.short.clone()
+    let id = r.session.id.clone()
+    let sp = r.span
+    match r.address.target {
+        .Event { turn, n, at } => {
+            let evs = ix.events_span(id, turn, n, turn)?
+            if evs.is_empty() { return threadhop.render.error("${threadhop.model.event_address(short, turn, n)} does not exist") }
+            let e = evs[0].clone()
+            if at > 0 && at >= e.text.len() {
+                return threadhop.render.error("${threadhop.model.event_address(short, turn, n)}@${at} is past the end of the event (${e.text.len()} bytes); nearest: ${threadhop.model.event_address(short, turn, n)}")
+            }
+            let line = event_text(e, short, true, at, o.max, o.max_param)
+            threadhop.render.Reply { text: threadhop.render.finish(true, [line], ctx, []) }
+        }
+        .Session => read_session(mut ix, r, o, ctx)?,
+        .Turns { .. } | .Span { .. } => {
+            let page = threadhop.render.Page.new(ctx, 0)
+            let cut = fill(mut ix, id, short, sp, o, mut page)?
+            if page.lines.is_empty() && cut.is_none() {
+                return threadhop.render.Reply { text: threadhop.render.finish(false, [], ctx, ["No events at ${r.address.format()} match${if o.params.is_empty() { " the default kinds (prompt, reply, tool_call)" } else { o.params }}."]) }
+            }
+            let last: Vec<str> = []
+            if cut is .Some(c) { last.push(c) }
+            threadhop.render.Reply { text: threadhop.render.finish(true, page.lines.view_of(), ctx, last.view_of()) }
+        }
+    }
+}
+
+fn resume(short: str, to: u64, o: Opts) -> threadhop.render.Resume {
+    threadhop.render.Resume { pre: "Cut at the size limit. Continue with: read ${short}/", to, post: o.params.clone() }
+}
+
+/// Adds the selected events of `sp` to `page`, a turn at a time. When one does not fit,
+/// returns the last line that continues from where the page was cut.
+fn fill(mut ix: threadhop.index.Index, id: str, short: str, sp: threadhop.tools.Span, o: Opts, mut page: threadhop.render.Page) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    for t in sp.turn..sp.to + 1 {
+        let from = if t == sp.turn { sp.n } else { 1 }
+        // Select over the whole turn so a path filter still sees calls before `from`.
+        for e in select(ix.events_span(id, t, 1, t)?.view_of(), o) {
+            if e.n < from { continue }
+            let line = event_text(e, short, false, 0, o.max, o.max_param)
+            if page.push_tagged(line, e.turn, e.n) { continue }
+            if page.lines.is_empty() {
+                // Even alone this event does not fit: show its head so the continuation
+                // starts after it, keeping room for the longest continuation line.
+                let reserve = resume(short, sp.to, o).line(std.u64.MAX, std.u64.MAX).len() + 1 + "…".len()
+                let room = if page.room > reserve + 1 { page.room - reserve - 1 } else { 0 }
+                let _ = page.push_tagged(threadhop.model.clip(line, room), e.turn, e.n)
+                continue
+            }
+            return .Some(page.cut(e.turn, e.n, resume(short, sp.to, o)))
+        }
+    }
+    .None
+}
+
+/// The most recent whole turns that fit, oldest first. When even the last turn does not
+/// fit, it is read like a turn address and cut.
+fn read_session(mut ix: threadhop.index.Index, r: threadhop.tools.Resolved, o: Opts, ctx: threadhop.render.Ctx) -> threadhop.render.Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    let short = r.short.clone()
+    let id = r.session.id.clone()
+    let count = r.session.turn_count
+    if count == 0 { return threadhop.render.Reply { text: threadhop.render.finish(false, [], ctx, ["Session ${short} has no turns yet."]) } }
+    let page = threadhop.render.Page.new(ctx, 0)
+    let blocks: Vec<Vec<str>> = []
+    let used: u64 = 0
+    let first = count + 1
+    let t = count
+    while t >= 1 {
+        let lines = lines_of(ix.events_span(id, t, 1, t)?.view_of(), short, o)
+        let b = bytes_of(lines.view_of())
+        let earlier = if t > 1 { earlier_line(short, t - 1, o).len() + 1 } else { 0 }
+        if used + b + earlier > page.cap { break }
+        used += b
+        blocks.push(lines)
+        first = t
+        t -= 1
+    }
+    let last: Vec<str> = []
+    if first == count + 1 {
+        // Not even the last turn fits: read it like a turn address, keeping room for both last lines.
+        let earlier = if count > 1 { earlier_line(short, count - 1, o) } else { "" }
+        if !earlier.is_empty() { page.cap = if page.cap > earlier.len() + 1 { page.cap - earlier.len() - 1 } else { 0 } }
+        page.room = page.cap
+        let sp = threadhop.tools.Span { turn: count, n: 1, to: count }
+        let cut = fill(mut ix, id, short, sp, o, mut page)?
+        if cut is .Some(c) { last.push(c) }
+        if !earlier.is_empty() { last.push(earlier) }
+        return threadhop.render.Reply { text: threadhop.render.finish(true, page.lines.view_of(), ctx, last.view_of()) }
+    }
+    let body: Vec<str> = []
+    let i = blocks.len()
+    while i > 0 {
+        i -= 1
+        for l in blocks[i] { body.push(l.clone()) }
+    }
+    if first > 1 { last.push(earlier_line(short, first - 1, o)) }
+    if body.is_empty() {
+        return threadhop.render.Reply { text: threadhop.render.finish(false, [], ctx, ["No events in session ${short} match${if o.params.is_empty() { " the default kinds" } else { o.params }}."]) }
+    }
+    threadhop.render.Reply { text: threadhop.render.finish(true, body.view_of(), ctx, last.view_of()) }
+}

@@ -1,0 +1,120 @@
+namespace threadhop.tokens
+
+// Code-aware token splitting for the FTS index.
+//
+// The engine's `unicode61` tokenizer already splits on punctuation and `_`, so
+// `auth/session.ts` indexes `auth`, `session`, `ts` and `parse_byte_range`
+// indexes `parse`, `byte`, `range`. What it cannot do is split case changes:
+// `parseByteRange` becomes the single token `parsebyterange`. So for every
+// identifier we append:
+//   - the camelCase parts of each `_`-separated segment (`parse byte range`),
+//   - for `_`-joined identifiers, the joined form (`parsebyterange`), so a
+//     camelCase query finds snake_case text and the other way round.
+// The result goes into the indexed column only; events keep the original text.
+//
+// Changing this function changes what old FTS rows were built from: bump
+// `threadhop.index.SCHEMA_VERSION` with it so caches rebuild.
+
+fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 0x80u8
+}
+
+fn lower(b: u8) -> u8 { std.text.ascii_lower(b) }
+
+/// Appends the camelCase parts of `seg` (lowercased, space-separated) to `out`.
+/// Returns whether `seg` had any case boundary.
+fn push_camel_parts(seg: view str, mut out: std.bytes.Bytes) -> bool {
+    let n = seg.len()
+    let starts: Vec<u64> = [0]
+    for i in 1..n {
+        let prev = seg.byte(i - 1)
+        let cur = seg.byte(i)
+        if !std.text.is_ascii_upper(cur) { continue }
+        // aB, 8B: a capital after a lowercase letter or a digit starts a part.
+        if std.text.is_ascii_lower(prev) || std.text.is_ascii_digit(prev) {
+            starts.push(i)
+            continue
+        }
+        // ABc: the last capital of a run starts a part when a lowercase letter follows.
+        if std.text.is_ascii_upper(prev) && i + 1 < n && std.text.is_ascii_lower(seg.byte(i + 1)) {
+            starts.push(i)
+        }
+    }
+    if starts.len() < 2 { return false }
+    for k in 0..starts.len() {
+        let a = starts[k]
+        let b = if k + 1 < starts.len() { starts[k + 1] } else { n }
+        if !out.is_empty() { out.push_byte(' ') }
+        for i in a..b { out.push_byte(lower(seg.byte(i))) }
+    }
+    true
+}
+
+fn push_word_extras(word: view str, mut out: std.bytes.Bytes) {
+    let segs: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < word.len() {
+        while i < word.len() && word.byte(i) == '_' { i += 1 }
+        let a = i
+        while i < word.len() && word.byte(i) != '_' { i += 1 }
+        if i > a { segs.push((a, i)) }
+    }
+    for s in segs {
+        let _ = push_camel_parts(word[s.0..s.1], mut out)
+    }
+    if segs.len() > 1 {
+        if !out.is_empty() { out.push_byte(' ') }
+        for s in segs {
+            for j in s.0..s.1 { out.push_byte(lower(word.byte(j))) }
+        }
+    }
+}
+
+/// The extra tokens for `text`, space-separated, in text order (empty when none).
+pub fn extra_tokens(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if !is_word_byte(text.byte(i)) { i += 1; continue }
+        let a = i
+        while i < n && is_word_byte(text.byte(i)) { i += 1 }
+        // Word edges sit next to ASCII bytes or the text's ends, so the slice is on char boundaries.
+        push_word_extras(text[a..i], mut out)
+    }
+    // Parts are cut only before ASCII capitals, so multi-byte characters are copied whole.
+    out.to_str() ?? ""
+}
+
+/// The lowercase camelCase parts of one query word (`LeaseToken` → `lease token`), or ""
+/// when it has no case boundary. `find` searches such a word as this phrase, which the extra
+/// tokens of `index_text` hold wherever the identifier appears, even inside a longer one.
+pub fn camel_phrase(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..word.len() { if !is_word_byte(word.byte(i)) || word.byte(i) == '_' { return "" } }
+    if !push_camel_parts(word[0..word.len()], mut out) { return "" }
+    out.to_str() ?? ""
+}
+
+/// What to write into the FTS column for `text`: the text plus its extra tokens.
+pub fn index_text(text: str) -> str {
+    let extra = extra_tokens(text)
+    if extra.is_empty() { return text.clone() }
+    let out = text.clone()
+    out.push("\n")
+    out.push(extra)
+    out
+}
+
+/// What to write into the FTS `tool` column for a tool name: one token, lowercase, with
+/// punctuation dropped (`exec_command` → `execcommand`, `container.exec` → `containerexec`).
+/// The name's parts stay out of the index, so a query word such as `command` does not match
+/// every call of a tool whose name happens to contain it.
+pub fn tool_token(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alnum(b) { out.push_byte(lower(b)) } else if b >= 0x80u8 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}

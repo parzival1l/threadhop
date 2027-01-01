@@ -1,0 +1,216 @@
+namespace threadhop.ui
+
+// `threadhop-ui`: the desktop window. It opens the same cache as the MCP server
+// (`$XDG_CACHE_HOME/threadhop/index.db`), brings it up to date once at start, on `r` and
+// every few seconds, and serves the view model's requests between window turns.
+
+const USAGE: str = """
+    threadhop-ui: browse and search coding-agent sessions (Claude Code, Codex, OpenCode, Antigravity).
+
+    Usage: threadhop-ui [ADDRESS] [options]
+
+      ADDRESS            open a session, turn or event (a1b2c3d4, a1b2c3d4/t12, a1b2c3d4/t12.e4)
+      --search QUERY     run a search at start
+      --filter TEXT      filter the session list by project or harness
+      --kinds LIST       event kinds to show: prompt,reply,thinking,tool_call,tool_result
+      --tool NAME        only tool calls and results of this tool
+      --expand           expand the selected event
+      --deep             search depth deep: list and search subagent sessions too (S toggles)
+      --focus PANE       sessions, turns or events
+      --no-outline       start with the turn navigator hidden
+      --light            OpenCode light instead of dark
+      --size WxH         initial window size in points (default 1360x840)
+      --keys             open the keyboard shortcuts overlay
+      --no-refresh       read the cache as it is, without indexing new history
+
+    Keys: j/k or arrows move, tab and h/l switch panes, enter opens, space expands,
+    y (Cmd+C) copies the selected address, / (Cmd+F) searches, o shows the turn
+    navigator, [ and ] step turns, S toggles search depth, f filters sessions, t filters tools, 1-5 toggle
+    event kinds (0 shows all), T switches light and dark, r refreshes, ? lists every
+    key, q (Cmd+Q) quits.
+    """
+
+/// Seconds between automatic refreshes.
+const AUTO_REFRESH_S: i64 = 10
+
+pub struct Opts {
+    pub address: str = ""
+    pub search: str = ""
+    pub filter: str = ""
+    pub kinds: str = ""
+    pub tool: str = ""
+    pub expand: bool = false
+    pub deep: bool = false
+    pub focus: str = ""
+    pub refresh: bool = true
+    pub outline: bool = true
+    pub light: bool = false
+    pub keys: bool = false
+    pub w: f32 = 1360.0
+    pub h: f32 = 840.0
+    pub help: bool = false
+    pub error: str = ""
+}
+
+/// Reads the command line. `--headless-render PATH` and `--frames N` belong to the native
+/// window host (offscreen rendering), so they are skipped here.
+pub fn parse_args(args: [str]) -> Opts {
+    let o = Opts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let val = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        let takes = a == "--search" || a == "--filter" || a == "--kinds" || a == "--tool" || a == "--focus" || a == "--open" || a == "--size" || a == "--headless-render" || a == "--frames"
+        if takes && i + 1 >= args.len() { o.error = "${a} needs a value"; return o }
+        if a == "--search" { o.search = val.clone() }
+        else if a == "--filter" { o.filter = val.clone() }
+        else if a == "--kinds" { o.kinds = val.clone() }
+        else if a == "--tool" { o.tool = val.clone() }
+        else if a == "--focus" { o.focus = val.clone() }
+        else if a == "--open" { o.address = val.clone() }
+        else if a == "--size" {
+            let parts = val.split("x")
+            let w = if parts.len() == 2 { std.num.parse_u64(parts[0].trim()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } } else { 0 }
+            let h = if parts.len() == 2 { std.num.parse_u64(parts[1].trim()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } } else { 0 }
+            if w < 900 || h < 520 || w > 8000 || h > 8000 { o.error = "--size wants WxH in points, at least 900x520, e.g. 1280x800"; return o }
+            o.w = w.to_f32()
+            o.h = h.to_f32()
+        }
+        else if a == "--expand" { o.expand = true }
+        else if a == "--deep" { o.deep = true }
+        else if a == "--no-refresh" { o.refresh = false }
+        else if a == "--no-outline" { o.outline = false }
+        else if a == "--light" { o.light = true }
+        else if a == "--keys" { o.keys = true }
+        else if a == "--help" || a == "-h" { o.help = true }
+        else if a == "--headless-render" || a == "--frames" || a == "--headless-daemon" { }
+        else if a.starts_with("-") { o.error = "unknown option ${a}"; return o }
+        else { o.address = a.clone() }
+        i += if takes { 2 } else { 1 }
+    }
+    o
+}
+
+/// Applies the start-up options that only change the view model.
+pub fn apply_opts(mut s: State, o: Opts) {
+    if !o.filter.is_empty() { s.filter = o.filter.clone() }
+    if !o.kinds.is_empty() {
+        s.kinds = [false, false, false, false, false]
+        for k in o.kinds.split(",") {
+            if threadhop.model.Kind.parse(k.trim()) is .Some(kind) { s.kinds[kind_ix(kind)] = true }
+        }
+    }
+    if !o.tool.is_empty() { s.tool = o.tool.clone() }
+    if !o.search.is_empty() { s.query = o.search.clone(); s.pending.push(.Search { query: o.search.clone() }) }
+    s.outline_open = o.outline
+    if o.deep { s.deep = true }
+    s.light = o.light
+    s.help_open = o.keys
+    if o.focus == "turns" { s.focus_pane(.Turns) }
+    if o.focus == "events" { s.focus = .Events }
+    if o.focus == "sessions" { s.focus = .Sessions }
+}
+
+/// Resolves an address against the cache and sets up the jump to it.
+pub fn Store.open_address(mut st: Store, mut s: State, address: str) needs { std.sys.Fs } {
+    let taken = std.mem.replace(mut st.ix, .None)
+    match move taken {
+        .None => s.status = "Cannot open ${address}: the index is not available",
+        .Some(ix) => {
+            let r: Result<threadhop.tools.Resolved, str> = try { .Ok(threadhop.tools.resolve(mut ix, address)?) } catch {
+                threadhop.model.AddressError { message } => .Err(message),
+                e => .Err("${e}"),
+            }
+            match r {
+                .Ok(res) => {
+                    let (turn, n, focus): (u64, u64, Pane) = match res.address.target {
+                        .Session => (res.session.turn_count, 1, .Turns),
+                        .Turns { from, .. } => (from, 1, .Turns),
+                        .Event { turn, n, .. } => (turn, n, .Events),
+                        .Span { turn, n, .. } => (turn, n, .Events),
+                    }
+                    // A subagent session is listed only at depth deep.
+                    if !res.session.parent_id.is_empty() { s.deep = true }
+                    s.jump = .Some(Jump { session: res.session.id.clone(), turn, n })
+                    s.focus_pane(focus)
+                }
+                .Err(m) => s.status = threadhop.model.first_line(m),
+            }
+            close_ix(std.mem.replace(mut st.ix, .Some(ix)))
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let o = parse_args(std.os.args().view_of())
+    if o.help { let _ = try std.sys.Stdio.write_out("${USAGE}\n"); return 0 }
+    if !o.error.is_empty() { std.sys.Stdio.eprintln("threadhop-ui: ${o.error}\n${USAGE}"); return 2 }
+    let s = State { home: std.sys.Env.var("HOME") ?? "", now_ns: std.sys.Clock.wall().ns }
+    let st = Store.new(threadhop.index.default_path(), threadhop.index.Roots.default())
+    defer Store.close(move st)
+    if o.refresh { st.refresh(mut s) } else { st.reopen(mut s) }
+    apply_opts(mut s, o)
+    if !o.address.is_empty() { st.open_address(mut s, o.address) }
+    s.pending.push(.Sessions)
+    let _ = st.serve(mut s)
+    if o.expand { s.toggle_expand() }
+    let code = provide { ui.WindowHost } { run_window(mut s, mut st, o.refresh, ui.Size { w: o.w, h: o.h }) }
+    if code == 2 { std.sys.Stdio.eprintln("threadhop-ui: could not open a window (no display, or the GPU renderer is missing)") }
+    code
+}
+
+/// The main window: a standard titled window in the palette's appearance, no smaller than the
+/// two panes need.
+pub fn window_spec(light: bool, size: ui.Size) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: size, min: .Some(ui.Size { w: 900.0, h: 520.0 }) }
+        theme: if light { .Light } else { .Dark }
+    }
+}
+
+/// Reads the room the native title bar takes (the macOS traffic lights over a transparent
+/// title bar; nothing on Linux, headless or in full screen) into the state. True when it
+/// changed.
+fn sync_chrome(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) -> bool needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let leased = r.take_slot(ix)
+    let ins: ui.TitlebarInsets = ui.TitlebarInsets {}
+    if move leased is .Some(lw) {
+        ins = lw.sh.titlebar_insets()
+        r.restore_slot(ix, move lw)
+    }
+    if ins.top == s.chrome_top && ins.left == s.chrome_left { return false }
+    s.chrome_top = ins.top
+    s.chrome_left = ins.left
+    true
+}
+
+fn run_window(mut s: State, mut st: Store, auto: bool, size: ui.Size) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let opened = false
+    loop {
+        let more = r.next(mut s, { st0, mut sh =>
+            sh.window_with(ui.app.MAIN, window_title(st0), window_spec(st0.light, size))
+            sh.on_close(Msg.Quit)
+            // Cmd+Q and Quit ThreadHop in the app menu.
+            sh.on_quit(Msg.Quit)
+            if auto { sh.every("refresh", std.time.seconds(AUTO_REFRESH_S), Msg.AutoRefresh) }
+        }, { _w, st1, mut v => draw(st1, mut v) }, update)
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { return 2 }
+            opened = true
+        }
+        if !more { break }
+        if sync_chrome(mut r, mut s) { r.invalidate(ui.app.MAIN) }
+        if s.pending.is_empty() { continue }
+        s.now_ns = std.sys.Clock.wall().ns
+        let copies = st.serve(mut s)
+        for c in copies {
+            let ok = ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), c)
+            s.status = if ok { "Copied ${c}" } else { "Could not write the clipboard; the address is ${c}" }
+        }
+        r.invalidate(ui.app.MAIN)
+    }
+    0
+}

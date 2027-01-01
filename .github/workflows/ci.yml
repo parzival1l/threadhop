@@ -1,0 +1,125 @@
+name: CI
+
+# Checks the Blood MCP server: type check, unit tests, release build, the
+# JSON-RPC end-to-end script, and the golden end-to-end test over synthetic
+# history for all four harnesses. See AGENTS.md.
+#
+# `blood` runs on the pinned toolchain (BLOOD_VERSION, matching
+# workspace.blood) and is the required job. `blood-latest` runs the
+# same checks on the newest Blood release, after relocking deps and
+# applying `blood rewrite` to it; it is continue-on-error, so a new Blood
+# release that breaks the package warns without blocking.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * *"
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.30"
+
+jobs:
+  blood:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang 19, lld and jq
+        # The desktop UI's headless tests compile C that needs clang 19+.
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q clang-19 lld-19 jq
+          echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+
+      - name: Cache the Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" \
+              | sh -s -- --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - run: blood --version
+      - run: blood check
+      - run: blood test
+      - run: blood build threadhop.server.main --release -o target/threadhop
+      - run: tests/e2e.sh target/threadhop
+      - name: Synthetic history matches the formats
+        run: |
+          python3 bench/gen_history.py --home "$RUNNER_TEMP/th-home" --events 20000 --golden
+          python3 bench/check_gen.py --home "$RUNNER_TEMP/th-home" --golden-ref bench/golden.json
+      - run: python3 bench/golden_e2e.py --bin target/threadhop
+
+  blood-latest:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    env:
+      BLOOD_TOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang 19, lld and jq
+        # The desktop UI's headless tests compile C that needs clang 19+.
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q clang-19 lld-19 jq
+          echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve the latest Blood release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/anomalyco/blood/releases/latest | jq -r .tag_name)
+          case "$tag" in v[0-9]*) ;; *) echo "unexpected latest tag: $tag" >&2; exit 1 ;; esac
+          echo "BLOOD_LATEST=${tag#v}" >> "$GITHUB_ENV"
+          echo "Latest Blood release: ${tag#v} (pinned: $(grep -o 'toolchain: "[^"]*"' workspace.blood))"
+
+      - name: Cache the Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_LATEST }}
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.blood/toolchains/v${BLOOD_LATEST}/blood" ]; then
+            curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_LATEST}/tools/install/install.sh" \
+              | sh -s -- --version "$BLOOD_LATEST"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - run: blood --version
+      - name: Move the package to the latest toolchain
+        run: |
+          set -euo pipefail
+          blood pkg update
+          blood rewrite --to "$BLOOD_LATEST" --allow-dirty --apply
+          git diff --stat
+      - run: blood check
+      - run: blood test
+      - run: blood build threadhop.server.main --release -o target/threadhop
+      - run: tests/e2e.sh target/threadhop
+      - name: Synthetic history matches the formats
+        run: |
+          python3 bench/gen_history.py --home "$RUNNER_TEMP/th-home" --events 20000 --golden
+          python3 bench/check_gen.py --home "$RUNNER_TEMP/th-home" --golden-ref bench/golden.json
+      - run: python3 bench/golden_e2e.py --bin target/threadhop

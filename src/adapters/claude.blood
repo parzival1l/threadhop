@@ -1,0 +1,495 @@
+namespace threadhop.adapters.claude
+
+// Claude Code JSONL (`~/.claude/projects/<project>/<session>.jsonl`) to events.
+//
+// Mirrors `threadhop_core/indexer.py` and `src/claude-transcript.ts` (migration/typescript):
+// - Assistant text blocks that share `message.id` and follow each other merge into one
+//   reply (thinking likewise), also when the chunks arrive in separate reads.
+// - User lines with `toolUseResult` or `tool_result` blocks are tool results, not prompts.
+// - Subagents: `<session>/subagents/agent-<id>.jsonl` (2.x) and `agent-<id>.jsonl` beside the
+//   sessions (1.x) are child sessions with ID `<id>` (the `agentId`), parent `sessionId` (or
+//   the directory name), and agent type and spawning call from `agent-<id>.meta.json` when
+//   present. A main file's `Agent`/`Task` result names the child in `toolUseResult.agentId`,
+//   which links the call to it. `isSidechain` and `agentId` lines inside a main file are
+//   skipped: current Claude Code writes them to the subagent file, not the main one, and
+//   indexing both would index each subagent twice. `isMeta` and repeated `uuid` lines are
+//   skipped.
+// - User lines the harness wrote itself never become prompts: `promptSource: "system"`,
+//   `origin.kind: "task-notification"` or `turnOrigin: "task_notification"` (an async
+//   subagent's `<task-notification>`), and `<task-notification>` blocks in older lines.
+// - Only `user` and `assistant` records carry content. `custom-title` (`/rename`) titles the
+//   session; `ai-title` and `summary` title it until a custom title appears. Every other record
+//   type is ignored without counting it, because Claude Code adds new ones often (2.1.x:
+//   system, file-history-snapshot, file-history-delta, queue-operation, progress, attachment,
+//   last-prompt, agent-name, pr-link, mode, permission-mode, cost-state, atis-latch,
+//   tools-used, call-started, api-request, api-request-blob, api-request-route,
+//   api-request-shape, bridge-session, session-owner, derived-from, history-suppression,
+//   data-flow-records, data-flow-incomplete, artifact-autoreact-ledger,
+//   artifact-comment-monitor). Only malformed lines count as skipped.
+// - Harness chrome (`<system-reminder>`, `<bash-*>`, `<local-command-*>`, slash-command
+//   markup, skill-load banners, interrupt markers) is removed from prompts.
+// A main session's ID is the file name without `.jsonl`.
+
+
+/// Tags whose whole block is harness chrome in user text.
+const CHROME_TAGS: [str; 8] = ["system-reminder", "bash-input", "bash-stdout", "bash-stderr", "local-command-caveat", "local-command-stdout", "local-command-stderr", "task-notification"]
+
+pub fn discover(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk_dir(root, mut out)
+    out.sort()
+    out
+}
+
+fn walk_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try std.sys.Fs.list(dir)
+    let .Ok(list) = move entries else { return }
+    for e in list {
+        let path = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            walk_dir(path, mut out)
+        } else if e.kind == .File {
+            if e.name.ends_with(".jsonl") { out.push(path) }
+        }
+    }
+}
+
+/// What a read carries over to the next read of the same file.
+struct State {
+    /// `message.id` of the assistant message the last event came from ("" otherwise).
+    mid: str
+    /// Kind name of the last event emitted ("" before any).
+    kind: str
+    /// `uuid` of the last user/assistant line handled.
+    uuid: str
+    /// A `custom-title` was seen: generated titles no longer replace it.
+    custom: bool = false
+}
+
+fn State.decode(s: str) -> State {
+    let parts = s.split("\t")
+    if parts.len() >= 4 && parts[0] == "c1" {
+        return State { mid: parts[1].clone(), kind: parts[2].clone(), uuid: parts[3].clone(), custom: parts.len() > 4 && parts[4] == "1" }
+    }
+    State { mid: "", kind: "", uuid: "" }
+}
+
+fn State.encode(st: State) -> str { "c1\t${st.mid}\t${st.kind}\t${st.uuid}\t${if st.custom { "1" } else { "0" }}" }
+
+/// Whether `path` is a subagent transcript (`agent-<id>.jsonl`).
+pub fn is_subagent_file(path: str) -> bool { threadhop.adapters.basename(path).starts_with("agent-") }
+
+pub fn read(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = threadhop.adapters.read_lines(src.path, src.cursor, src.size)?
+    let stem = threadhop.adapters.stem(src.path, ".jsonl")
+    let sub = is_subagent_file(src.path)
+    let sid = if sub { stem[6..stem.len()].clone() } else { stem }
+    let st = State.decode(src.state)
+    let meta = threadhop.adapters.SessionMeta { id: sid.clone() }
+    let links: Vec<threadhop.adapters.Link> = []
+    if sub {
+        // `<parent>/subagents/agent-<id>.jsonl`: the parent is the directory above; a 1.x file
+        // beside the sessions names it in each line's `sessionId` (read below).
+        let dir = std.path.parent(src.path) ?? ""
+        if threadhop.adapters.basename(dir) == "subagents" { meta.parent = threadhop.adapters.basename(std.path.parent(dir) ?? "") }
+        let info = agent_meta("${src.path[0..src.path.len() - 6]}.meta.json")
+        meta.agent = info.0.clone()
+        if !info.1.is_empty() && !meta.parent.is_empty() {
+            links.push(threadhop.adapters.Link { child: sid.clone(), parent: meta.parent.clone(), call_id: info.1.clone(), agent: info.0.clone() })
+        }
+    }
+    let events: Vec<threadhop.adapters.NewEvent> = []
+    let skipped: u64 = 0
+    let seen: Set<str> = Set.new()
+    let b = lines.bytes.view_of()
+    let a: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != '\n' { continue }
+        let line = b[a..i]
+        a = i + 1
+        if is_blank(line) { continue }
+        match try handle_line(line, sid, sub, mut st, mut meta, mut seen, mut links) {
+            .Ok(.Some(evs)) => events.append_move(move evs),
+            .Ok(.None) => skipped += 1,
+            .Err(_) => skipped += 1,
+        }
+    }
+    if sub && meta.parent.is_empty() {
+        // A subagent whose parent is not known yet (its lines carry no `sessionId`) waits.
+        return threadhop.adapters.Batch { cursor: src.cursor, state: src.state.clone() }
+    }
+    threadhop.adapters.Batch {
+        sessions: [meta],
+        events,
+        links,
+        cursor: lines.end,
+        state: st.encode(),
+        skipped,
+        more: lines.end < src.size && lines.end > src.cursor,
+    }
+}
+
+fn is_blank(line: [u8]) -> bool {
+    for c in line {
+        if !(c == ' ' || c == '\t' || c == '\r') { return false }
+    }
+    true
+}
+
+/// A string field, or "" when missing, null or not a string.
+fn str_field(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return "" }
+    if v.kind()? == .Str { v.as_str()? } else { "" }
+}
+
+fn bool_field(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return false }
+    if v.kind()? == .Bool { v.as_bool()? } else { false }
+}
+
+/// The events of one line, `.None` for a malformed or unknown record (counted as skipped),
+/// or an empty list for a record that is valid but shows nothing.
+fn handle_line(line: [u8], sid: str, sub: bool, mut st: State, mut meta: threadhop.adapters.SessionMeta, mut seen: Set<str>, mut links: Vec<threadhop.adapters.Link>) -> Option<Vec<threadhop.adapters.NewEvent>> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    // Validate the whole record before reading it, so a bad line emits nothing.
+    let probe = c
+    probe.skip_value()?
+    if !is_blank(line[probe.offset()..line.len()]) { return .None }
+    if c.kind()? != .Object { return .None }
+    let ty = str_field(c, "type")?
+    let none: Vec<threadhop.adapters.NewEvent> = []
+    if ty == "custom-title" {
+        let t = str_field(c, "customTitle")?
+        if !t.is_empty() { meta.title = t; st.custom = true }
+        return .Some(none)
+    }
+    if ty == "ai-title" || ty == "summary" {
+        let t = str_field(c, if ty == "ai-title" { "aiTitle" } else { "summary" })?
+        if !t.is_empty() && !st.custom { meta.title = t }
+        return .Some(none)
+    }
+    // Any other record type carries nothing ThreadHop shows (see the list above).
+    if ty != "user" && ty != "assistant" { return .Some(none) }
+    if bool_field(c, "isMeta")? { return .Some(none) }
+    if sub {
+        if meta.parent.is_empty() { meta.parent = str_field(c, "sessionId")? }
+    } else if bool_field(c, "isSidechain")? || !str_field(c, "agentId")?.is_empty() {
+        return .Some(none)
+    }
+    let uuid = str_field(c, "uuid")?
+    if !uuid.is_empty() {
+        if uuid == st.uuid || seen.contains(uuid) { return .Some(none) }
+        seen.insert(uuid.clone())
+        st.uuid = uuid
+    }
+    let .Some(msg) = c.opt_field("message")? else { return .None }
+    if msg.kind()? != .Object { return .None }
+    let .Some(content) = msg.opt_field("content")? else { return .None }
+    let ts = str_field(c, "timestamp")?
+    let cwd = str_field(c, "cwd")?
+    if meta.cwd.is_empty() && !cwd.is_empty() { meta.cwd = cwd }
+    if !ts.is_empty() {
+        if meta.started_at.is_empty() { meta.started_at = ts.clone() }
+        meta.updated_at = ts.clone()
+    }
+    if ty == "user" {
+        let evs = user_events(c, content, sid, ts, mut st)?
+        if !sub { spawn_link(c, evs.view_of(), sid, mut links)? }
+        return .Some(evs)
+    }
+    .Some(assistant_events(msg, content, sid, ts, mut st)?)
+}
+
+fn user_events(c: std.json.Cursor, content: std.json.Cursor, sid: str, ts: str, mut st: State) -> Vec<threadhop.adapters.NewEvent> fails { std.json.Bad } {
+    let out: Vec<threadhop.adapters.NewEvent> = []
+    // Any user line ends an assistant message: chunks after it never merge across it.
+    st.mid = ""
+    let has_result = match c.opt_field("toolUseResult")? {
+        .Some(v) => v.kind()? != .Null,
+        .None => false,
+    }
+    let texts: Vec<str> = []
+    let attachment = false
+    let ck = content.kind()?
+    if ck == .Str {
+        texts.push(content.as_str()?)
+    } else if ck == .Array {
+        let it = content
+        while it.next_elem()? is .Some(block) {
+            if block.kind()? != .Object { continue }
+            let bt = str_field(block, "type")?
+            if bt == "tool_result" {
+                out.push(threadhop.adapters.NewEvent {
+                    session: sid.clone(),
+                    kind: .ToolResult,
+                    ts: ts.clone(),
+                    is_error: bool_field(block, "is_error")?,
+                    call_id: str_field(block, "tool_use_id")?,
+                    text: result_text(block)?,
+                })
+            } else if bt == "text" {
+                texts.push(str_field(block, "text")?)
+            } else if bt == "image" || bt == "document" {
+                attachment = true
+            }
+        }
+    }
+    if !out.is_empty() {
+        st.kind = "tool_result"
+        return out
+    }
+    if has_result {
+        // Older lines carry the output only as `toolUseResult` and string content.
+        out.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .ToolResult, ts: ts.clone(), text: std.text.join(texts, "\n").trim() })
+        st.kind = "tool_result"
+        return out
+    }
+    if system_originated(c)? { return out }
+    let text = clean_user_text(std.text.join(texts, "\n\n"))
+    if text.is_empty() && attachment { text = "[attachment]" }
+    if text.is_empty() || text.starts_with("[Request interrupted by user") { return out }
+    out.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .Prompt, ts: ts.clone(), text })
+    st.kind = "prompt"
+    out
+}
+
+/// The link from an `Agent`/`Task` call to the subagent its result names in
+/// `toolUseResult.agentId`.
+fn spawn_link(c: std.json.Cursor, evs: [threadhop.adapters.NewEvent], sid: str, mut links: Vec<threadhop.adapters.Link>) fails { std.json.Bad } {
+    let .Some(r) = c.opt_field("toolUseResult")? else { return }
+    if r.kind()? != .Object { return }
+    let child = str_field(r, "agentId")?
+    if child.is_empty() { return }
+    for e in evs {
+        if e.kind == .ToolResult && !e.call_id.is_empty() {
+            links.push(threadhop.adapters.Link { child, parent: sid.clone(), call_id: e.call_id.clone(), agent: str_field(r, "agentType")? })
+            return
+        }
+    }
+}
+
+/// `agentType` and `toolUseId` of a subagent's `agent-<id>.meta.json`, or "" when missing.
+fn agent_meta(path: str) -> (str, str) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() { return ("", "") }
+    let b = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(b.view_of())
+    let got = try { (str_field(c, "agentType")?, str_field(c, "toolUseId")?) }
+    match got { .Ok(v) => v, .Err(_) => ("", "") }
+}
+
+/// A user line the harness wrote itself, such as an async subagent's task notification.
+fn system_originated(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if str_field(c, "promptSource")? == "system" || str_field(c, "turnOrigin")? == "task_notification" { return true }
+    let .Some(o) = c.opt_field("origin")? else { return false }
+    o.kind()? == .Object && str_field(o, "kind")? == "task-notification"
+}
+
+/// A tool_result block's output: its string content, or its text blocks joined.
+fn result_text(block: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(v) = block.opt_field("content")? else { return "" }
+    let k = v.kind()?
+    if k == .Str { return v.as_str()? }
+    if k != .Array { return "" }
+    let parts: Vec<str> = []
+    let it = v
+    while it.next_elem()? is .Some(p) {
+        if p.kind()? != .Object { continue }
+        let pt = str_field(p, "type")?
+        if pt == "text" { parts.push(str_field(p, "text")?) } else if pt == "image" { parts.push("[image]") }
+    }
+    std.text.join(parts, "\n")
+}
+
+fn assistant_events(msg: std.json.Cursor, content: std.json.Cursor, sid: str, ts: str, mut st: State) -> Vec<threadhop.adapters.NewEvent> fails { std.json.Bad } {
+    let out: Vec<threadhop.adapters.NewEvent> = []
+    let mid = str_field(msg, "id")?
+    let ck = content.kind()?
+    if ck == .Str {
+        push_text(mut out, mut st, .Reply, sid, ts, mid, strip_tag(content.as_str()?, "system-reminder").trim())
+        return out
+    }
+    if ck != .Array { return out }
+    let it = content
+    while it.next_elem()? is .Some(block) {
+        if block.kind()? != .Object { continue }
+        let bt = str_field(block, "type")?
+        if bt == "text" {
+            push_text(mut out, mut st, .Reply, sid, ts, mid, strip_tag(str_field(block, "text")?, "system-reminder").trim())
+        } else if bt == "thinking" {
+            push_text(mut out, mut st, .Thinking, sid, ts, mid, str_field(block, "thinking")?.trim())
+        } else if bt == "tool_use" {
+            let name = str_field(block, "name")?
+            let tool = if name.is_empty() { "Unknown" } else { name }
+            let input_raw: str = "{}"
+            let paths: Vec<str> = []
+            let abbr = tool.clone()
+            if block.opt_field("input")? is .Some(input) {
+                if input.kind()? == .Object {
+                    input_raw = std.text.from_utf8_slice(input.raw()?) ?? "{}"
+                    abbr = abbreviate(tool, input)?
+                    paths = tool_paths(tool, input)?
+                }
+            }
+            out.push(threadhop.adapters.NewEvent {
+                session: sid.clone(),
+                kind: .ToolCall,
+                ts: ts.clone(),
+                tool: tool.clone(),
+                paths,
+                call_id: str_field(block, "id")?,
+                text: "${abbr}\n${input_raw}",
+            })
+            st.kind = "tool_call"
+            st.mid = mid.clone()
+        }
+    }
+    out
+}
+
+/// Emits a reply or thinking event, continuing the previous one when it came from the same
+/// assistant message and has the same kind.
+fn push_text(mut out: Vec<threadhop.adapters.NewEvent>, mut st: State, kind: threadhop.model.Kind, sid: str, ts: str, mid: str, text: str) {
+    if text.is_empty() { return }
+    let append = !mid.is_empty() && st.mid == mid && st.kind == kind.name()
+    out.push(threadhop.adapters.NewEvent { session: sid.clone(), kind, ts: ts.clone(), text: text.clone(), append })
+    st.kind = kind.name()
+    st.mid = mid.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Text cleaning
+// ---------------------------------------------------------------------------
+
+/// Removes every `<tag>…</tag>` block. An unclosed tag is left as it is.
+pub fn strip_tag(text: str, tag: str) -> str {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let out: str = ""
+    let at: u64 = 0
+    loop {
+        let .Ok(s) = try text.find_from(open, at) else { break }
+        let .Ok(e) = try text.find_from(close, s + open.len()) else { break }
+        out.push(text[at..s])
+        at = e + close.len()
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// The content of the first `<tag>…</tag>` block, trimmed.
+fn tag_content(text: str, tag: str) -> Option<str> {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let .Ok(s) = try text.find(open) else { return .None }
+    let .Ok(e) = try text.find_from(close, s + open.len()) else { return .None }
+    .Some(text[s + open.len()..e].trim())
+}
+
+/// A user line's text with harness chrome removed. A slash command with no other text
+/// becomes `/name args`; a skill-load banner becomes "".
+pub fn clean_user_text(text: str) -> str {
+    let t = text.clone()
+    for tag in CHROME_TAGS { t = strip_tag(t, tag) }
+    let cmd = tag_content(t, "command-name")
+    let args = tag_content(t, "command-args") ?? ""
+    for tag in ["command-name", "command-message", "command-args"] { t = strip_tag(t, tag) }
+    let residue = t.trim()
+    if residue.starts_with("Base directory for this skill:") { return "" }
+    match cmd {
+        .Some(name) => {
+            let head = if args.is_empty() { name } else { "${name} ${args}" }
+            if residue.is_empty() { head } else { "${head}\n${residue}" }
+        }
+        .None => residue,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool calls: one-line abbreviations (mirrors `abbreviate_tool_use`) and paths
+// ---------------------------------------------------------------------------
+
+fn base_or(path: str, fallback: str) -> str {
+    if path.is_empty() { fallback } else { threadhop.adapters.basename(path) }
+}
+
+pub fn abbreviate(tool: str, input: std.json.Cursor) -> str fails { std.json.Bad } {
+    if tool == "Read" { return "Reading ${base_or(str_field(input, "file_path")?, "file")}" }
+    if tool == "Write" { return "Writing ${base_or(str_field(input, "file_path")?, "file")}" }
+    if tool == "Edit" || tool == "MultiEdit" { return "Editing ${base_or(str_field(input, "file_path")?, "file")}" }
+    if tool == "NotebookEdit" { return "Editing ${base_or(str_field(input, "notebook_path")?, "notebook")}" }
+    if tool == "Bash" {
+        let cmd = threadhop.model.first_line(str_field(input, "command")?.trim())
+        return if cmd.is_empty() { "$ command" } else { threadhop.model.clip("$ ${cmd}", 160) }
+    }
+    if tool == "Glob" {
+        let p = str_field(input, "pattern")?
+        return if p.is_empty() { "Searching files" } else { "Searching for ${p}" }
+    }
+    if tool == "Grep" {
+        let p = str_field(input, "pattern")?
+        return if p.is_empty() { "Searching content" } else { "Searching for '${p}'" }
+    }
+    if tool == "Agent" || tool == "Task" {
+        let d = str_field(input, "description")?
+        return if d.is_empty() { "Running agent" } else { "Agent: ${d}" }
+    }
+    if tool == "WebFetch" {
+        let u = str_field(input, "url")?
+        return if u.len() > 50 { "Fetching ${u[0..u.floor_char_boundary(50)]}..." } else { "Fetching ${u}" }
+    }
+    if tool == "WebSearch" { return "Searching web for '${str_field(input, "query")?}'" }
+    if tool == "TodoWrite" { return "Updating todo list" }
+    tool.clone()
+}
+
+pub fn tool_paths(tool: str, input: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if tool == "Read" || tool == "Write" || tool == "Edit" || tool == "MultiEdit" {
+        push_path(mut out, str_field(input, "file_path")?)
+    } else if tool == "NotebookEdit" {
+        push_path(mut out, str_field(input, "notebook_path")?)
+    } else if tool == "Glob" || tool == "Grep" {
+        push_path(mut out, str_field(input, "path")?)
+    } else if tool == "Bash" {
+        for p in command_paths(str_field(input, "command")?) { push_path(mut out, p) }
+    }
+    out
+}
+
+fn push_path(mut out: Vec<str>, p: str) {
+    if !p.is_empty() && !out.contains(p) { out.push(p.clone()) }
+}
+
+fn is_shell_break(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ';' || b == '|' || b == '&' || b == '<' || b == '>' || b == '(' || b == ')' || b == '`'
+}
+
+/// Path-like words of a shell command: words with a `/`, or `name.ext` with a short
+/// alphanumeric extension. Flags, URLs, variables and numbers are left out.
+pub fn command_paths(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = cmd.len()
+    let i: u64 = 0
+    while i < n {
+        if is_shell_break(cmd.byte(i)) { i += 1; continue }
+        let a = i
+        while i < n && !is_shell_break(cmd.byte(i)) { i += 1 }
+        let w = std.text.trim_bytes(cmd[a..i].clone()) { b => b == '"' || b == '\'' }
+        if looks_like_path(w) && !out.contains(w) { out.push(w) }
+    }
+    out
+}
+
+fn looks_like_path(w: str) -> bool {
+    if w.len() < 3 || w.starts_with("-") || w.contains("://") || w.contains("$") || w.contains("=") || w.contains("*") { return false }
+    if w == "/dev/null" { return false }
+    let has_alpha = false
+    for k in 0..w.len() { if std.text.is_ascii_alpha(w.byte(k)) { has_alpha = true } }
+    if !has_alpha { return false }
+    if w.contains("/") { return true }
+    let dot = std.text.rfind(w, ".") ?? 0
+    if dot == 0 || dot + 1 >= w.len() || w.len() - dot - 1 > 8 { return false }
+    for k in dot + 1..w.len() { if !std.text.is_ascii_alnum(w.byte(k)) { return false } }
+    true
+}

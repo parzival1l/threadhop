@@ -1,0 +1,339 @@
+namespace threadhop.adapters.antigravity
+
+const BASE: str = "tests/fixtures/antigravity/home/.gemini"
+const MAIN: str = "7d0f2c1e-9b8a-4c3d-8e2f-1a2b3c4d5e6f"
+const SUB: str = "5a5a5a5a-1111-4222-8333-444444444444"
+const CLI: str = "c1c1c1c1-2222-4333-8444-555555555555"
+const BACKUP: str = "b0b0b0b0-3333-4444-8555-666666666666"
+
+fn logs(root: str, id: str) -> str { "${root}/brain/${id}/.system_generated/logs" }
+
+fn main_path() -> str { "${logs("${BASE}/antigravity", MAIN)}/transcript_full.jsonl" }
+
+fn read_all(path: str) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    read(threadhop.adapters.Source { path: path.clone(), size, cursor: 0, state: "" })?
+}
+
+fn kinds(b: threadhop.adapters.Batch) -> str {
+    let names: Vec<str> = []
+    for e in b.events { names.push(e.kind.name()) }
+    std.text.join(names, " ")
+}
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+fn main_lines() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for l in std.sys.Fs.read_text(main_path())?.lines() { out.push("${l}\n") }
+    out
+}
+
+fn sigs(evs: [threadhop.model.Event]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in evs { out.push("t${e.turn}.e${e.n} ${e.kind.name()} ${e.tool} ${e.is_error} ${e.call_id} ${threadhop.model.first_line(e.text)}") }
+    out
+}
+
+fn hits(mut ix: threadhop.index.Index, term: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    ix.match_events(threadhop.index.quote_term(term), 50)?.len()
+}
+
+test "discover: three roots, full transcript preferred, compact fallback, backup ignored" {
+    provide { std.sys.Host } {
+        let found = discover(BASE)
+        assert found.len() == 3
+        assert found[0] == "${logs("${BASE}/antigravity-cli", CLI)}/transcript.jsonl"
+        assert found[1] == "${logs("${BASE}/antigravity", SUB)}/transcript_full.jsonl"
+        assert found[2] == main_path()
+        for p in found { assert !p.contains("antigravity-backup") && !p.contains(BACKUP) }
+        assert discover("${BASE}/missing").len() == 0
+    }
+}
+
+test "discover: the same conversation in two roots yields the newest copy" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-agy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().clone()
+        let line = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"hi\"}\n"
+        let older = "${logs("${base}/antigravity", MAIN)}/transcript_full.jsonl"
+        let newer = "${logs("${base}/antigravity-ide", MAIN)}/transcript_full.jsonl"
+        write_file(older, line)?
+        write_file(newer, line)?
+        std.sys.Fs.set_times(older, .Omit, .At { value: std.time.Timestamp { ns: 1000000000 } })?
+        let found = discover(base)
+        assert found.len() == 1
+        assert found[0] == newer
+    }
+}
+
+test "read: kinds, skips and the RUNNING line waits" {
+    provide { std.sys.Host } {
+        let b = read_all(main_path())?
+        assert kinds(b) == "prompt thinking tool_call tool_call tool_result tool_result tool_call tool_result reply prompt tool_call tool_result tool_result"
+        // Only the cut-off line 14; SYSTEM_SDK, CHECKPOINT and RUNNING lines are not counted.
+        assert b.skipped == 1
+        let size = std.sys.Fs.stat(main_path())?.len
+        let lines = main_lines()?
+        assert b.cursor == size - lines[lines.len() - 1].len()
+        assert b.resets.len() == 1 && b.resets[0] == MAIN
+        for e in b.events {
+            assert e.session == MAIN
+            assert !e.text.contains("PLUMBING")
+            assert !e.text.contains("Retrying")
+        }
+    }
+}
+
+test "read: prompt tags are stripped and metadata blocks dropped" {
+    provide { std.sys.Host } {
+        let b = read_all(main_path())?
+        assert b.events[0].text == "Fix the failing test in src/math.ts"
+        assert b.events[0].ts == "2026-12-01T10:00:00.000Z"
+        assert b.events[9].text == "now run the full suite"
+        assert clean_prompt("Comments on artifact URI: file:///a.md\n\n<USER_REQUEST>\ndo it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nx\n</ADDITIONAL_METADATA>") == "Comments on artifact URI: file:///a.md\n\ndo it"
+        assert clean_prompt("<USER_REQUEST></USER_REQUEST><USER_SETTINGS_CHANGE>m</USER_SETTINGS_CHANGE>") == ""
+    }
+}
+
+test "read: two calls in one step get their results by position" {
+    provide { std.sys.Host } {
+        let b = read_all(main_path())?
+        let c1 = b.events[2]
+        let c2 = b.events[3]
+        let r1 = b.events[4]
+        let r2 = b.events[5]
+        assert c1.tool == "read_file" && c1.call_id == "s2.0"
+        assert c2.tool == "run_command" && c2.call_id == "s2.1"
+        assert r1.call_id == "s2.0" && !r1.is_error
+        assert r1.text == "export const add = (a, b) => a - b;"
+        assert r2.call_id == "s2.1" && r2.is_error
+        assert r2.text == "FAIL src/math.test.ts\ncommand exited with code 1"
+        assert b.events[6].call_id == "s7.0"
+        assert b.events[7].call_id == "s7.0" && !b.events[7].is_error
+    }
+}
+
+test "read: tool calls decode args, abbreviate and name paths" {
+    provide { std.sys.Host } {
+        let b = read_all(main_path())?
+        let rd = b.events[2]
+        assert threadhop.model.first_line(rd.text) == "Reading math.ts"
+        assert rd.text.contains("\"Path\":\"/home/dev/repo/src/math.ts\"")
+        assert rd.text.contains("\"StartLine\":1")
+        assert rd.paths.len() == 1 && rd.paths[0] == "/home/dev/repo/src/math.ts"
+        let run = b.events[3]
+        assert threadhop.model.first_line(run.text) == "$ npm test -- src/math.test.ts"
+        assert run.text.contains("\"Cwd\":\"/home/dev/repo\"")
+        assert run.text.contains("\"WaitMsBeforeAsync\":5000")
+        assert run.paths.len() == 1 && run.paths[0] == "src/math.test.ts"
+        let ed = b.events[6]
+        assert threadhop.model.first_line(ed.text) == "Editing math utils.ts"
+        assert ed.paths.len() == 1 && ed.paths[0] == "/home/dev/repo/src/math utils.ts"
+        assert b.events[1].text == "Read the file and run the test."
+        assert b.events[8].text == "`add` subtracted; I changed it to `a + b`."
+    }
+}
+
+test "read: ERROR_MESSAGE answers the open call, or stands alone as an error" {
+    provide { std.sys.Host } {
+        let b = read_all(main_path())?
+        let call = b.events[10]
+        assert call.call_id == "s11.0" && call.tool == "run_command"
+        let timed_out = b.events[11]
+        assert timed_out.call_id == "s11.0" && timed_out.is_error
+        assert timed_out.text == "tool call timed out"
+        let quota = b.events[12]
+        assert quota.call_id == "" && quota.is_error
+        assert quota.text == "Model quota exceeded"
+    }
+}
+
+test "read: metadata comes from conversation_summaries.db" {
+    provide { std.sys.Host } {
+        let b = read_all(main_path())?
+        assert b.sessions.len() == 1
+        let m = b.sessions[0]
+        assert m.id == MAIN
+        assert m.title == "Fix failing math test"
+        assert m.cwd == "/home/dev/my repo"
+        assert m.started_at == "2026-12-01T10:00:00.000Z"
+        assert m.updated_at == "2026-12-01T10:01:08.123Z"
+    }
+}
+
+test "read: without the database, the title comes from annotations" {
+    provide { std.sys.Host } {
+        let b = read_all("${logs("${BASE}/antigravity-cli", CLI)}/transcript.jsonl")?
+        assert kinds(b) == "prompt reply"
+        let m = b.sessions[0]
+        assert m.id == CLI
+        assert m.title == "CLI \"flags\" — overview"
+        assert m.cwd == ""
+        assert m.started_at == "2026-12-02T09:00:00.250Z"
+        assert !m.updated_at.is_empty()
+    }
+}
+
+test "read: a subagent conversation is a child session whose delegated task is its first prompt" {
+    provide { std.sys.Host } {
+        let b = read_all("${logs("${BASE}/antigravity", SUB)}/transcript_full.jsonl")?
+        assert kinds(b) == "prompt prompt reply"
+        assert b.events[0].text == "Research SUBAGENT how add() is used"
+        assert b.sessions.len() == 1
+        assert b.sessions[0].id == SUB
+        assert b.sessions[0].parent == MAIN
+        assert b.sessions[0].agent == "research"
+    }
+}
+
+test "read: without the database, a first message from another conversation marks a subagent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-agy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${logs(dir.path(), SUB)}/transcript_full.jsonl"
+        let ls: Vec<str> = [
+            "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-01T10:00:00Z sender=${MAIN} priority=MESSAGE_PRIORITY_HIGH content=Count the callers\\n</SYSTEM_MESSAGE>\"}",
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:01Z\",\"content\":\"Two callers.\"}",
+            "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:02Z\",\"content\":\"<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-01T10:00:02Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] restarted\\n</SYSTEM_MESSAGE>\"}",
+            "",
+        ]
+        write_file(path, std.text.join(ls, "\n"))?
+        let b = read_all(path)?
+        assert kinds(b) == "prompt reply"
+        assert b.events[0].text == "Count the callers"
+        assert b.sessions[0].parent == MAIN
+    }
+}
+
+test "read: a parent's tool result naming the created subagent links the call to it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-agy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${logs(dir.path(), MAIN)}/transcript_full.jsonl"
+        let ls: Vec<str> = [
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"go\"}",
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:01Z\",\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{\"Prompt\":\"\\\"look\\\"\"}}]}",
+            "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:02Z\",\"content\":\"Created the following subagent:\\n{\\n  \\\"conversationId\\\": \\\"${SUB}\\\"\\n}\"}",
+            "",
+        ]
+        write_file(path, std.text.join(ls, "\n"))?
+        let b = read_all(path)?
+        assert kinds(b) == "prompt tool_call tool_result"
+        assert b.links.len() == 1
+        assert b.links[0].child == SUB
+        assert b.links[0].parent == MAIN
+        assert b.links[0].call_id == "s1.0"
+    }
+}
+
+test "read: lines out of step order are indexed in step order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-agy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${logs(dir.path(), MAIN)}/transcript_full.jsonl"
+        let ls: Vec<str> = [
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"go\"}",
+            "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:02Z\",\"content\":\"out\"}",
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:01Z\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"\\\"ls\\\"\"}}]}",
+            "",
+        ]
+        write_file(path, std.text.join(ls, "\n"))?
+        let b = read_all(path)?
+        assert kinds(b) == "prompt tool_call tool_result"
+        assert b.events[2].call_id == "s1.0"
+        assert b.events[2].text == "out"
+    }
+}
+
+test "index: refresh indexes the main conversations only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-agy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ix = threadhop.index.Index.open(dir.join("index.db")?)?
+        defer threadhop.index.Index.close(move ix)
+        let r = ix.refresh(threadhop.index.Roots { antigravity: BASE })?
+        assert r.errors.len() == 0
+        assert r.sources == 3
+        assert ix.count("SELECT count(*) FROM sessions")? == 3
+        assert ix.count("SELECT count(*) FROM sessions WHERE parent_id = ''")? == 2
+        // The subagent is a child session: its events stay out of the default search table.
+        if ix.session(SUB)? is .Some(sub) { assert sub.parent_id == MAIN; assert sub.turn_count == 2 } else { assert false }
+        assert ix.session(BACKUP)?.is_none()
+        assert ix.count("SELECT count(*) FROM events_fts WHERE events_fts MATCH 'SUBAGENT'")? == 0
+        assert ix.count("SELECT count(*) FROM events_fts_sub WHERE events_fts_sub MATCH 'SUBAGENT'")? == 3
+        assert hits(mut ix, "BACKUP")? == 0
+        if ix.session(MAIN)? is .Some(s) {
+            assert s.harness == .Antigravity
+            assert s.turn_count == 2
+            assert s.cwd == "/home/dev/my repo"
+        } else { assert false }
+        let s = sigs(ix.session_events(MAIN)?.view_of())
+        assert s[4] == "t1.e5 tool_result read_file false s2.0 export const add = (a, b) => a - b;"
+        assert s[5] == "t1.e6 tool_result run_command true s2.1 FAIL src/math.test.ts"
+        let turns = ix.turns(MAIN)?
+        assert turns[0].outline_line == "\"Fix the failing test in src/math.ts\"  read_file  run_command npm test ✗  edit_file math utils.ts  \"`add` subtracted; I changed it to `a + b`.\""
+    }
+}
+
+test "index: a RUNNING line is indexed once it completes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-agy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lines = main_lines()?
+        let path = "${logs("${dir.path()}/antigravity", MAIN)}/transcript_full.jsonl"
+        write_file(path, std.text.join(lines, ""))?
+        let ix = threadhop.index.Index.open(dir.join("index.db")?)?
+        defer threadhop.index.Index.close(move ix)
+        let r1 = ix.ingest(path, .Antigravity)?
+        assert r1.events == 13
+        assert hits(mut ix, "Retrying")? == 0
+        // The same step rewritten in place as DONE, then a new prompt appended.
+        let last = lines[lines.len() - 1].replace("\"RUNNING\"", "\"DONE\"")
+        let first: Vec<str> = []
+        for i in 0..lines.len() - 1 { first.push(lines[i].clone()) }
+        let head = std.text.join(first, "")
+        write_file(path, "${head}${last}{\"step_index\":16,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:02:00Z\",\"content\":\"thanks\"}\n")?
+        let r2 = ix.ingest(path, .Antigravity)?
+        assert r2.status == .Read
+        assert r2.events == 2
+        let s = sigs(ix.session_events(MAIN)?.view_of())
+        assert s.len() == 15
+        assert s[13] == "t2.e5 reply  false  Retrying the suite now."
+        assert s[14] == "t3.e1 prompt  false  thanks"
+        assert hits(mut ix, "Retrying")? == 1
+    }
+}
+
+test "index: a rewritten earlier step resets the session" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-agy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lines = main_lines()?
+        let path = "${logs("${dir.path()}/antigravity", MAIN)}/transcript_full.jsonl"
+        write_file(path, std.text.join(lines, ""))?
+        let ix = threadhop.index.Index.open(dir.join("index.db")?)?
+        defer threadhop.index.Index.close(move ix)
+        let _ = ix.ingest(path, .Antigravity)?
+        assert hits(mut ix, "subtracted")? == 1
+        // Step 9's reply is rewritten (longer) and the file grows: not a shrink, so only the
+        // adapter can notice.
+        let text = std.text.join(lines, "").replace("`add` subtracted; I changed it to `a + b`.", "REWRITTEN reply after a rewind of the conversation")
+        write_file(path, text)?
+        let r = ix.ingest(path, .Antigravity)?
+        assert r.status == .Read
+        let s = sigs(ix.session_events(MAIN)?.view_of())
+        assert s.len() == 13
+        assert s[8] == "t1.e9 reply  false  REWRITTEN reply after a rewind of the conversation"
+        assert hits(mut ix, "subtracted")? == 0
+        assert hits(mut ix, "REWRITTEN")? == 1
+        assert hits(mut ix, "suite")? == 1
+        assert ix.count("SELECT count(*) FROM turns")? == 2
+    }
+}

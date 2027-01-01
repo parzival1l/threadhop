@@ -1,0 +1,178 @@
+namespace threadhop.ui
+
+// Store tests: the view model driven against a real cache built from the test fixtures,
+// through the same requests the window sends.
+
+const CLAUDE_ROOT: str = "tests/fixtures/claude"
+const CODEX_ROOT: str = "tests/fixtures/codex"
+const CLAUDE_SID: str = "11111111-aaaa-4bbb-8ccc-000000000001"
+
+fn fixture_roots() -> threadhop.index.Roots {
+    threadhop.index.Roots { claude: CLAUDE_ROOT, codex: CODEX_ROOT }
+}
+
+fn has_id(s: State, id: str) -> bool {
+    for r in s.sessions { if r.id == id { return true } }
+    false
+}
+
+test "refresh and serve load the sessions, the newest turn and its events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-ui-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let st = Store.new(dir.join("cache/index.db")?, fixture_roots())
+        defer Store.close(move st)
+        let s = State {}
+        st.refresh(mut s)
+        assert s.notes.is_empty()
+        s.pending.push(.Sessions)
+        let copies = st.serve(mut s)
+        assert copies.is_empty()
+        assert s.pending.is_empty()
+        assert s.loaded
+        assert s.sessions.len() >= 2
+        assert has_id(s, CLAUDE_SID)
+        // The newest session is selected, with its last turn and that turn's events loaded.
+        let first = s.sessions[0].clone()
+        assert s.session_id() == first.id
+        assert s.turns_of == first.id
+        assert s.turns.len() == first.turns
+        assert s.turn_n() == first.turns
+        assert s.events_of == first.id
+        assert s.events_turn == first.turns
+        assert !s.visible.is_empty()
+        assert s.events[0].kind == .Prompt
+        assert s.events[0].n == 1
+        assert !first.short.is_empty()
+        assert first.id.starts_with(first.short)
+    }
+}
+
+test "a search hit jumps to its session, turn and event" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-ui-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let st = Store.new(dir.join("cache/index.db")?, fixture_roots())
+        defer Store.close(move st)
+        let s = State {}
+        st.refresh(mut s)
+        s.pending.push(.Sessions)
+        let _ = st.serve(mut s)
+        // The Claude fixture's failed test run: tool_result ✗ "FAILED test_offsets".
+        s.query = "test_offsets FAILED"
+        s.run_search()
+        let _ = st.serve(mut s)
+        assert s.search_open
+        assert !s.hits.is_empty()
+        let h = s.hits[0].clone()
+        assert h.session == CLAUDE_SID
+        assert h.harness == "claude"
+        assert h.label.contains("✗")
+        s.open_hit()
+        let _ = st.serve(mut s)
+        assert s.jump.is_none()
+        assert s.focus == .Events
+        assert s.session_id() == CLAUDE_SID
+        assert s.turn_n() == h.turn
+        let .Some(e) = s.event() else { assert false; return }
+        assert e.n == h.n
+        assert e.kind == .ToolResult
+        assert e.is_error
+        assert s.address() == threadhop.model.event_address(h.short, h.turn, h.n)
+        s.copy_address()
+        assert st.serve(mut s) == [s.address()]
+    }
+}
+
+test "a shallow search leaves subagent sessions out; a deep one marks their hits with the parent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-ui-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let st = Store.new(dir.join("cache/index.db")?, fixture_roots())
+        defer Store.close(move st)
+        let s = State {}
+        st.refresh(mut s)
+        s.pending.push(.Sessions)
+        let _ = st.serve(mut s)
+        // Only the fixture's subagent file holds "zebraquokka".
+        s.query = "zebraquokka"
+        s.run_search()
+        let _ = st.serve(mut s)
+        assert s.hits.is_empty()
+        s.toggle_depth()
+        let _ = st.serve(mut s)
+        assert s.deep
+        assert !s.hits.is_empty()
+        for h in s.hits {
+            assert h.session != CLAUDE_SID
+            assert !h.parent.is_empty() && CLAUDE_SID.starts_with(h.parent)
+        }
+    }
+}
+
+test "with the writer lock held elsewhere the store reads the cache read-only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-ui-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("cache/index.db")?
+        let st = Store.new(path, fixture_roots())
+        defer Store.close(move st)
+        let s = State {}
+        st.refresh(mut s)
+        // Another process (a running MCP server) takes the writer lock.
+        let other = threadhop.index.WriterLock.acquire(dir.join("cache")?)
+        assert other.is_some()
+        st.refresh(mut s)
+        assert s.notes.len() == 1
+        assert s.notes[0].contains("read")
+        s.pending.push(.Sessions)
+        let _ = st.serve(mut s)
+        assert has_id(s, CLAUDE_SID)
+        match move other {
+            .Some(l) => threadhop.index.WriterLock.release(move l),
+            .None => (),
+        }
+        // Once it lets go, the next refresh writes again.
+        st.refresh(mut s)
+        assert s.notes.is_empty()
+    }
+}
+
+test "an address from the command line opens its event" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-ui-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let st = Store.new(dir.join("cache/index.db")?, fixture_roots())
+        defer Store.close(move st)
+        let s = State {}
+        st.refresh(mut s)
+        st.open_address(mut s, "11111111/t1.e2")
+        assert s.focus == .Events
+        s.pending.push(.Sessions)
+        let _ = st.serve(mut s)
+        assert s.session_id() == CLAUDE_SID
+        assert s.turn_n() == 1
+        let .Some(e) = s.event() else { assert false; return }
+        assert e.n == 2
+        let bad = State {}
+        st.open_address(mut bad, "zzzzzzzz")
+        assert bad.jump.is_none()
+        assert bad.status.contains("unknown session")
+    }
+}
+
+test "an empty history loads an empty list" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-ui-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let st = Store.new(dir.join("cache/index.db")?, threadhop.index.Roots { claude: dir.join("none")? })
+        defer Store.close(move st)
+        let s = State {}
+        st.refresh(mut s)
+        s.pending.push(.Sessions)
+        let _ = st.serve(mut s)
+        assert s.loaded
+        assert s.sessions.is_empty()
+        assert s.session_id() == ""
+    }
+}

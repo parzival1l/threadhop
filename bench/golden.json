@@ -1,0 +1,1064 @@
+{
+  "version": 1,
+  "end": "2026-12-31T00:00:00Z",
+  "note": "Positions use ThreadHop addresses: turn and event numbers count from 1, e1 is the prompt. Every term occurs in exactly one main-agent event; absent_terms occur only in content ThreadHop must skip; subagent_terms occur only in child_sessions, which tools search only at depth=deep.",
+  "sessions": [
+    {
+      "harness": "claude",
+      "key": "A",
+      "id": "c0de0a01-5eed-4a11-8b00-000000000001",
+      "cwd": "/Users/dev/code/payments-api",
+      "title": "Fix ledger reconciler split batches",
+      "started_at": "2026-12-29T10:00:00.000Z",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 2,
+          "kinds": [
+            "prompt",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 3,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 4,
+          "kinds": [
+            "prompt",
+            "reply",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 5,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "claude",
+      "key": "B",
+      "id": "c0de0b02-5eed-4a11-8b00-000000000002",
+      "cwd": "/Users/dev/code/payments-api",
+      "title": "Rename ledger rollout flag",
+      "started_at": "2026-12-30T09:00:00.000Z",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 2,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 3,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "codex",
+      "key": "A",
+      "id": "0199aa01-5eed-7a11-8b00-000000000001",
+      "cwd": "/Users/dev/code/payments-api",
+      "title": "Fix ledger reconciler split batches",
+      "started_at": "2026-12-29T10:00:00.000Z",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 2,
+          "kinds": [
+            "prompt",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 3,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 4,
+          "kinds": [
+            "prompt",
+            "reply",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 5,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "codex",
+      "key": "B",
+      "id": "0199bb02-5eed-7a11-8b00-000000000002",
+      "cwd": "/Users/dev/code/payments-api",
+      "title": "Rename ledger rollout flag",
+      "started_at": "2026-12-30T09:00:00.000Z",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 2,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 3,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "opencode",
+      "key": "A",
+      "id": "ses_f00d0a000001GoldenSessionA",
+      "cwd": "/Users/dev/code/payments-api",
+      "title": "Fix ledger reconciler split batches",
+      "started_at": "2026-12-29T10:00:00.000Z",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 2,
+          "kinds": [
+            "prompt",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 3,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 4,
+          "kinds": [
+            "prompt",
+            "reply",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 5,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "opencode",
+      "key": "B",
+      "id": "ses_f00d0b000002GoldenSessionB",
+      "cwd": "/Users/dev/code/payments-api",
+      "title": "Rename ledger rollout flag",
+      "started_at": "2026-12-30T09:00:00.000Z",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 2,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 3,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "antigravity",
+      "key": "A",
+      "id": "a9a90a01-5eed-4a11-8b00-000000000001",
+      "cwd": "/Users/dev/code/payments-api",
+      "title": "Fix ledger reconciler split batches",
+      "started_at": "2026-12-29T10:00:00.000Z",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 2,
+          "kinds": [
+            "prompt",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 3,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "thinking",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 4,
+          "kinds": [
+            "prompt",
+            "reply",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 5,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "antigravity",
+      "key": "B",
+      "id": "a9a90b02-5eed-4a11-8b00-000000000002",
+      "cwd": "/Users/dev/code/payments-api",
+      "title": "Rename ledger rollout flag",
+      "started_at": "2026-12-30T09:00:00.000Z",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 2,
+          "kinds": [
+            "prompt",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "reply"
+          ]
+        },
+        {
+          "n": 3,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    }
+  ],
+  "terms": [
+    {
+      "term": "vexmorrow",
+      "harness": "claude",
+      "session": "c0de0a01-5eed-4a11-8b00-000000000001",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "drallibex",
+      "harness": "claude",
+      "session": "c0de0a01-5eed-4a11-8b00-000000000001",
+      "turn": 2,
+      "event": 2,
+      "kind": "thinking"
+    },
+    {
+      "term": "quintarelle",
+      "harness": "claude",
+      "session": "c0de0a01-5eed-4a11-8b00-000000000001",
+      "turn": 2,
+      "event": 5,
+      "kind": "reply"
+    },
+    {
+      "term": "zantheroid",
+      "harness": "claude",
+      "session": "c0de0a01-5eed-4a11-8b00-000000000001",
+      "turn": 3,
+      "event": 3,
+      "kind": "tool_result"
+    },
+    {
+      "term": "morblesque",
+      "harness": "claude",
+      "session": "c0de0a01-5eed-4a11-8b00-000000000001",
+      "turn": 4,
+      "event": 3,
+      "kind": "tool_call"
+    },
+    {
+      "term": "plombitude",
+      "harness": "codex",
+      "session": "0199aa01-5eed-7a11-8b00-000000000001",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "skerravine",
+      "harness": "codex",
+      "session": "0199aa01-5eed-7a11-8b00-000000000001",
+      "turn": 2,
+      "event": 2,
+      "kind": "thinking"
+    },
+    {
+      "term": "thrunkadel",
+      "harness": "codex",
+      "session": "0199aa01-5eed-7a11-8b00-000000000001",
+      "turn": 2,
+      "event": 5,
+      "kind": "reply"
+    },
+    {
+      "term": "wexendrite",
+      "harness": "codex",
+      "session": "0199aa01-5eed-7a11-8b00-000000000001",
+      "turn": 3,
+      "event": 3,
+      "kind": "tool_result"
+    },
+    {
+      "term": "gulvaspar",
+      "harness": "codex",
+      "session": "0199aa01-5eed-7a11-8b00-000000000001",
+      "turn": 4,
+      "event": 3,
+      "kind": "tool_call"
+    },
+    {
+      "term": "brindlewock",
+      "harness": "opencode",
+      "session": "ses_f00d0a000001GoldenSessionA",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "frazzlemote",
+      "harness": "opencode",
+      "session": "ses_f00d0a000001GoldenSessionA",
+      "turn": 2,
+      "event": 2,
+      "kind": "thinking"
+    },
+    {
+      "term": "glimmerquat",
+      "harness": "opencode",
+      "session": "ses_f00d0a000001GoldenSessionA",
+      "turn": 2,
+      "event": 5,
+      "kind": "reply"
+    },
+    {
+      "term": "cradlebunk",
+      "harness": "opencode",
+      "session": "ses_f00d0a000001GoldenSessionA",
+      "turn": 3,
+      "event": 3,
+      "kind": "tool_result"
+    },
+    {
+      "term": "snorvelith",
+      "harness": "opencode",
+      "session": "ses_f00d0a000001GoldenSessionA",
+      "turn": 4,
+      "event": 3,
+      "kind": "tool_call"
+    },
+    {
+      "term": "yarpentine",
+      "harness": "antigravity",
+      "session": "a9a90a01-5eed-4a11-8b00-000000000001",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "oxbellium",
+      "harness": "antigravity",
+      "session": "a9a90a01-5eed-4a11-8b00-000000000001",
+      "turn": 2,
+      "event": 2,
+      "kind": "thinking"
+    },
+    {
+      "term": "trundlevex",
+      "harness": "antigravity",
+      "session": "a9a90a01-5eed-4a11-8b00-000000000001",
+      "turn": 2,
+      "event": 5,
+      "kind": "reply"
+    },
+    {
+      "term": "zibberant",
+      "harness": "antigravity",
+      "session": "a9a90a01-5eed-4a11-8b00-000000000001",
+      "turn": 3,
+      "event": 3,
+      "kind": "tool_result"
+    },
+    {
+      "term": "quaffleroy",
+      "harness": "antigravity",
+      "session": "a9a90a01-5eed-4a11-8b00-000000000001",
+      "turn": 4,
+      "event": 3,
+      "kind": "tool_call"
+    }
+  ],
+  "shared_terms": [
+    {
+      "term": "hollowbriar",
+      "hits": [
+        {
+          "harness": "claude",
+          "session": "c0de0b02-5eed-4a11-8b00-000000000002",
+          "turn": 1,
+          "event": 1,
+          "kind": "prompt"
+        },
+        {
+          "harness": "codex",
+          "session": "0199bb02-5eed-7a11-8b00-000000000002",
+          "turn": 1,
+          "event": 1,
+          "kind": "prompt"
+        },
+        {
+          "harness": "opencode",
+          "session": "ses_f00d0b000002GoldenSessionB",
+          "turn": 1,
+          "event": 1,
+          "kind": "prompt"
+        },
+        {
+          "harness": "antigravity",
+          "session": "a9a90b02-5eed-4a11-8b00-000000000002",
+          "turn": 1,
+          "event": 1,
+          "kind": "prompt"
+        }
+      ]
+    }
+  ],
+  "edited_paths": [
+    {
+      "harness": "claude",
+      "path": "/Users/dev/code/payments-api/internal/ledger/reconcile_claude_golden.go",
+      "match": "reconcile_claude_golden.go",
+      "k": 5,
+      "calls": [
+        {
+          "harness": "claude",
+          "session": "c0de0a01-5eed-4a11-8b00-000000000001",
+          "turn": 2,
+          "event": 3,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "claude",
+          "session": "c0de0a01-5eed-4a11-8b00-000000000001",
+          "turn": 3,
+          "event": 5,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "claude",
+          "session": "c0de0a01-5eed-4a11-8b00-000000000001",
+          "turn": 4,
+          "event": 3,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "claude",
+          "session": "c0de0b02-5eed-4a11-8b00-000000000002",
+          "turn": 2,
+          "event": 2,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "claude",
+          "session": "c0de0b02-5eed-4a11-8b00-000000000002",
+          "turn": 2,
+          "event": 4,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        }
+      ]
+    },
+    {
+      "harness": "codex",
+      "path": "/Users/dev/code/payments-api/internal/ledger/reconcile_codex_golden.go",
+      "match": "reconcile_codex_golden.go",
+      "k": 5,
+      "calls": [
+        {
+          "harness": "codex",
+          "session": "0199aa01-5eed-7a11-8b00-000000000001",
+          "turn": 2,
+          "event": 3,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "codex",
+          "session": "0199aa01-5eed-7a11-8b00-000000000001",
+          "turn": 3,
+          "event": 5,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "codex",
+          "session": "0199aa01-5eed-7a11-8b00-000000000001",
+          "turn": 4,
+          "event": 3,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "codex",
+          "session": "0199bb02-5eed-7a11-8b00-000000000002",
+          "turn": 2,
+          "event": 2,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "codex",
+          "session": "0199bb02-5eed-7a11-8b00-000000000002",
+          "turn": 2,
+          "event": 4,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        }
+      ]
+    },
+    {
+      "harness": "opencode",
+      "path": "/Users/dev/code/payments-api/internal/ledger/reconcile_opencode_golden.go",
+      "match": "reconcile_opencode_golden.go",
+      "k": 5,
+      "calls": [
+        {
+          "harness": "opencode",
+          "session": "ses_f00d0a000001GoldenSessionA",
+          "turn": 2,
+          "event": 3,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "opencode",
+          "session": "ses_f00d0a000001GoldenSessionA",
+          "turn": 3,
+          "event": 5,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "opencode",
+          "session": "ses_f00d0a000001GoldenSessionA",
+          "turn": 4,
+          "event": 3,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "opencode",
+          "session": "ses_f00d0b000002GoldenSessionB",
+          "turn": 2,
+          "event": 2,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "opencode",
+          "session": "ses_f00d0b000002GoldenSessionB",
+          "turn": 2,
+          "event": 4,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        }
+      ]
+    },
+    {
+      "harness": "antigravity",
+      "path": "/Users/dev/code/payments-api/internal/ledger/reconcile_antigravity_golden.go",
+      "match": "reconcile_antigravity_golden.go",
+      "k": 5,
+      "calls": [
+        {
+          "harness": "antigravity",
+          "session": "a9a90a01-5eed-4a11-8b00-000000000001",
+          "turn": 2,
+          "event": 3,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "antigravity",
+          "session": "a9a90a01-5eed-4a11-8b00-000000000001",
+          "turn": 3,
+          "event": 5,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "antigravity",
+          "session": "a9a90a01-5eed-4a11-8b00-000000000001",
+          "turn": 4,
+          "event": 3,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "antigravity",
+          "session": "a9a90b02-5eed-4a11-8b00-000000000002",
+          "turn": 2,
+          "event": 2,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        },
+        {
+          "harness": "antigravity",
+          "session": "a9a90b02-5eed-4a11-8b00-000000000002",
+          "turn": 2,
+          "event": 4,
+          "kind": "tool_call",
+          "tool_op": "edit"
+        }
+      ]
+    }
+  ],
+  "fail_then_pass": [
+    {
+      "harness": "claude",
+      "command": "go test ./internal/ledger/ -run TestReconcileSplitBatch -count=1",
+      "session": "c0de0a01-5eed-4a11-8b00-000000000001",
+      "turn": 3,
+      "fail": {
+        "call": 2,
+        "result": 3,
+        "is_error": true
+      },
+      "pass": {
+        "call": 7,
+        "result": 8,
+        "is_error": false
+      },
+      "error_signal": "tool_result.is_error=true"
+    },
+    {
+      "harness": "codex",
+      "command": "go test ./internal/ledger/ -run TestReconcileSplitBatch -count=1",
+      "session": "0199aa01-5eed-7a11-8b00-000000000001",
+      "turn": 3,
+      "fail": {
+        "call": 2,
+        "result": 3,
+        "is_error": true
+      },
+      "pass": {
+        "call": 7,
+        "result": 8,
+        "is_error": false
+      },
+      "error_signal": "output text 'Process exited with code 1' (no structured flag)"
+    },
+    {
+      "harness": "opencode",
+      "command": "go test ./internal/ledger/ -run TestReconcileSplitBatch -count=1",
+      "session": "ses_f00d0a000001GoldenSessionA",
+      "turn": 3,
+      "fail": {
+        "call": 2,
+        "result": 3,
+        "is_error": true
+      },
+      "pass": {
+        "call": 7,
+        "result": 8,
+        "is_error": false
+      },
+      "error_signal": "v1 bash part state.status='completed' with metadata.exit=1"
+    },
+    {
+      "harness": "antigravity",
+      "command": "go test ./internal/ledger/ -run TestReconcileSplitBatch -count=1",
+      "session": "a9a90a01-5eed-4a11-8b00-000000000001",
+      "turn": 3,
+      "fail": {
+        "call": 2,
+        "result": 3,
+        "is_error": true
+      },
+      "pass": {
+        "call": 7,
+        "result": 8,
+        "is_error": false
+      },
+      "error_signal": "agy 1.6 GENERIC exit_code=1 with status='DONE'"
+    }
+  ],
+  "absent_terms": [
+    {
+      "term": "plinthquor",
+      "harness": "claude",
+      "where": "system_reminder"
+    },
+    {
+      "term": "wobbleskite",
+      "harness": "claude",
+      "where": "sidechain"
+    },
+    {
+      "term": "crumplevat",
+      "harness": "claude",
+      "where": "meta_line"
+    },
+    {
+      "term": "bramblequist",
+      "harness": "claude",
+      "where": "task_notification"
+    },
+    {
+      "term": "snarfletide",
+      "harness": "claude",
+      "where": "api_request_blob"
+    },
+    {
+      "term": "trelliswamp",
+      "harness": "codex",
+      "where": "developer_message"
+    },
+    {
+      "term": "voxelbraid",
+      "harness": "codex",
+      "where": "environment_context"
+    },
+    {
+      "term": "dandertome",
+      "harness": "opencode",
+      "where": "synthetic_part"
+    },
+    {
+      "term": "flummoxite",
+      "harness": "opencode",
+      "where": "compaction_summary"
+    },
+    {
+      "term": "plovercask",
+      "harness": "antigravity",
+      "where": "additional_metadata"
+    },
+    {
+      "term": "grizzleform",
+      "harness": "antigravity",
+      "where": "system_message"
+    },
+    {
+      "term": "snickerbane",
+      "harness": "antigravity",
+      "where": "backup_only_conversation"
+    },
+    {
+      "term": "tarnquibble",
+      "harness": "antigravity",
+      "where": "sdk_hook"
+    }
+  ],
+  "child_sessions": [
+    {
+      "harness": "claude",
+      "id": "9f1c2b7d",
+      "parent": "c0de0a01-5eed-4a11-8b00-000000000001",
+      "parent_turn": 1,
+      "where": "subagent_file",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "claude",
+      "id": "5eedc0de",
+      "parent": "c0de0a01-5eed-4a11-8b00-000000000001",
+      "parent_turn": 1,
+      "where": "legacy_agent_file",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "codex",
+      "id": "0199aa01-5eed-7a11-8b00-0000000000f1",
+      "parent": "0199aa01-5eed-7a11-8b00-000000000001",
+      "parent_turn": 1,
+      "where": "subagent_rollout",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "opencode",
+      "id": "ses_f00d0a0000f1GoldenSubagent",
+      "parent": "ses_f00d0a000001GoldenSessionA",
+      "parent_turn": 1,
+      "where": "subagent_session",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "antigravity",
+      "id": "a9a90af1-5eed-4a11-8b00-0000000000f1",
+      "parent": "a9a90a01-5eed-4a11-8b00-000000000001",
+      "parent_turn": 1,
+      "where": "subagent_conversation",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    }
+  ],
+  "subagent_terms": [
+    {
+      "term": "gnarlpith",
+      "harness": "claude",
+      "where": "subagent_file",
+      "session": "9f1c2b7d",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "spindrooke",
+      "harness": "claude",
+      "where": "legacy_agent_file",
+      "session": "5eedc0de",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "murgleflint",
+      "harness": "codex",
+      "where": "subagent_rollout",
+      "session": "0199aa01-5eed-7a11-8b00-0000000000f1",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "quillborrow",
+      "harness": "opencode",
+      "where": "subagent_session",
+      "session": "ses_f00d0a0000f1GoldenSubagent",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "wombleflax",
+      "harness": "antigravity",
+      "where": "subagent_conversation",
+      "session": "a9a90af1-5eed-4a11-8b00-0000000000f1",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    }
+  ]
+}

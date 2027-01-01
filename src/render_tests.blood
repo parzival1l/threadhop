@@ -1,0 +1,102 @@
+namespace threadhop.render
+
+// 2026-06-01T00:00:00Z
+const NOW: i64 = 1780272000_000_000_000
+
+test "clamp keeps values in range and never rejects" {
+    assert clamp(.None, 1, 50, 10) == 10
+    assert clamp(.Some(0.0), 1, 50, 10) == 1
+    assert clamp(.Some(-7.0), 1, 50, 10) == 1
+    assert clamp(.Some(51.0), 1, 50, 10) == 50
+    assert clamp(.Some(1e30), 100, 20000, 500) == 20000
+    assert clamp(.Some(25.0), 1, 50, 10) == 25
+}
+
+test "age, home path and flatten" {
+    assert age("2026-05-31T23:59:30Z", NOW) == "30s"
+    assert age("2026-05-31T23:57:00.000Z", NOW) == "3m"
+    assert age("2026-05-31T19:00:00Z", NOW) == "5h"
+    assert age("2026-05-29T00:00:00Z", NOW) == "3d"
+    assert age("", NOW) == "?"
+    assert age("yesterday", NOW) == "?"
+    assert home_path("/home/dev/code/x", "/home/dev") == "~/code/x"
+    assert home_path("/home/dev", "/home/dev") == "~"
+    assert home_path("/home/devil/x", "/home/dev") == "/home/devil/x"
+    assert flatten("  a\n\n b\t c  ") == "a b c"
+}
+
+test "since: ages, dates and timestamps become ISO cutoffs" {
+    assert parse_since("30m", NOW)? == std.time.format_rfc3339(std.time.Timestamp { ns: NOW - 1800_000_000_000 })
+    assert parse_since("7d", NOW)?.starts_with("2026-05-25T00:00:00")
+    assert parse_since("2w", NOW)?.starts_with("2026-05-18T00:00:00")
+    assert parse_since("2026-03-01", NOW)? == "2026-03-01"
+    assert parse_since("2026-03-01T10:00:00Z", NOW)?.starts_with("2026-03-01T10:00:00")
+    // Ages past 1970 clamp to it instead of failing.
+    assert parse_since("99999999999d", NOW)?.starts_with("1970-01-01")
+    for bad in ["", "7", "d", "7x", "last week", "2026-13-01"] {
+        match try parse_since(bad, NOW) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.starts_with("since:"),
+        }
+    }
+}
+
+test "snippet centers on the first match and marks cuts" {
+    let long = "${std.text.join(Vec.filled(40, "lorem"), " ")} NEEDLE here ${std.text.join(Vec.filled(40, "ipsum"), " ")}"
+    let s = snippet(long, ["needle"], 160)
+    assert s.starts_with("…")
+    assert s.ends_with("…")
+    assert s.contains("NEEDLE here")
+    // 160 bytes of text plus two 3-byte ellipses.
+    assert s.len() == 166
+    // No match: the start of the text.
+    assert snippet(long, ["absent"], 160).starts_with("lorem lorem")
+    // A match near the end still fills the window.
+    let tail = snippet("${std.text.join(Vec.filled(60, "x"), " ")} END", ["end"], 40)
+    assert tail.ends_with("END")
+    assert tail.len() == 43
+    // Short text is returned flattened and whole.
+    assert snippet("a\nb", ["b"], 160) == "a b"
+    // Never splits a multi-byte character.
+    let wide = snippet(std.text.join(Vec.filled(100, "é"), ""), ["zz"], 9)
+    assert wide.replace("é", "").replace("…", "").is_empty()
+    assert wide.contains("é")
+}
+
+fn line_of(n: u64) -> str { std.text.join(Vec.filled(n, "x"), "") }
+
+test "page: exact budget, a cut drops lines until the resume line fits" {
+    let ctx = Ctx { now_ns: NOW }
+    let p = Page.new(ctx, 0)
+    // The reference line plus one body line of exactly the remaining bytes: 30,000 bytes in all.
+    let fill = BUDGET - REFERENCE.len() - 1
+    assert p.push_tagged(line_of(fill), 1, 1)
+    assert finish(true, p.lines.view_of(), ctx, []).len() == BUDGET
+    assert !p.push_tagged("y", 1, 2)
+    // One byte more does not fit.
+    let q = Page.new(ctx, 0)
+    assert !q.push_tagged(line_of(fill + 1), 1, 1)
+    // Three lines fill the page; the resume line forces the last one out.
+    let r = Page.new(ctx, 0)
+    let third = (fill - 2) / 3
+    assert r.push_tagged(line_of(third), 4, 1)
+    assert r.push_tagged(line_of(third), 4, 2)
+    assert r.push_tagged(line_of(fill - 2 - 2 * third), 4, 3)
+    assert !r.push_tagged("next", 4, 4)
+    let last = r.cut(4, 4, Resume { pre: "Continue with: read abc/", to: 9, post: " tool=Bash" })
+    assert last == "Continue with: read abc/t4.e3-t9 tool=Bash"
+    assert r.lines.len() == 2
+    let out = finish(true, r.lines.view_of(), ctx, [last.clone()])
+    assert out.len() <= BUDGET
+    assert out.ends_with(last)
+}
+
+test "notes take their bytes from the page" {
+    let ctx = Ctx { now_ns: NOW, notes: ["Note: read-only."] }
+    let p = Page.new(ctx, 0)
+    let fill = BUDGET - REFERENCE.len() - 1 - "Note: read-only.".len() - 1
+    assert p.push(line_of(fill))
+    let out = finish(true, p.lines.view_of(), ctx, [])
+    assert out.len() == BUDGET
+    assert out.ends_with("Note: read-only.")
+}
