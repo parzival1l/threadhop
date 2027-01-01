@@ -1,0 +1,203 @@
+namespace threadhop.ui
+
+// Carries out the view model's requests against the ThreadHop cache with the server's own
+// query helpers (`threadhop.index` and `threadhop.tools.find`). It never writes history:
+// the only file it writes is the rebuildable cache, and only while it holds the writer
+// lock, which it takes for one refresh and releases straight after so a running MCP server
+// can take it over. Between refreshes it reads the cache read-only.
+
+/// Most sessions the list loads.
+pub const SESSION_CAP: u64 = 5000
+/// Most search hits shown.
+pub const HIT_CAP: u64 = 50
+
+const READ_ONLY_NOTE: str = "Another ThreadHop process is updating the index; showing what it has indexed so far."
+
+pub linear struct Store {
+    priv ix: Option<threadhop.index.Index> = .None
+    priv path: str
+    priv roots: threadhop.index.Roots
+}
+
+pub fn Store.new(path: str, roots: threadhop.index.Roots) -> Store {
+    Store { path: path.clone(), roots: roots.clone() }
+}
+
+pub fn Store.close(move st: Store) needs { std.sys.Fs } {
+    let Store { ix, .. } = move st
+    close_ix(move ix)
+}
+
+fn close_ix(move ix: Option<threadhop.index.Index>) needs { std.sys.Fs } {
+    match move ix {
+        .Some(i) => threadhop.index.Index.close(move i),
+        .None => (),
+    }
+}
+
+/// Brings the cache up to date with the history under the roots, when no other process
+/// holds the writer lock, and reopens it read-only. Sets `s.notes`.
+pub fn Store.refresh(mut st: Store, mut s: State) needs { std.sys.Fs } {
+    s.notes = []
+    close_ix(std.mem.replace(mut st.ix, .None))
+    let dir = std.path.parent(st.path) ?? "."
+    match move threadhop.index.WriterLock.acquire(dir) {
+        .Some(lock) => {
+            let opened: Result<threadhop.index.Index, str> = try { .Ok(threadhop.index.Index.open(st.path)?) } catch {
+                std.sys.IoError { kind, .. } => .Err("${kind}"),
+                e => .Err("${e}"),
+            }
+            match move opened {
+                .Ok(ix) => {
+                    match try ix.refresh(st.roots) {
+                        .Ok(r) => {
+                            if r.errors.len() > 0 {
+                                s.notes.push(threadhop.model.clip("Skipped ${r.errors.len()} unreadable sources, e.g. ${r.errors[0]}", 200))
+                            }
+                        }
+                        .Err(e) => s.notes.push("Updating the index failed (${e}); it may be stale."),
+                    }
+                    threadhop.index.Index.close(move ix)
+                }
+                .Err(e) => s.notes.push("Cannot open the index at ${st.path}: ${e}"),
+            }
+            threadhop.index.WriterLock.release(move lock)
+        }
+        .None => s.notes.push(READ_ONLY_NOTE.clone()),
+    }
+    st.reopen(mut s)
+}
+
+/// Opens the cache read-only as it is.
+pub fn Store.reopen(mut st: Store, mut s: State) needs { std.sys.Fs } {
+    close_ix(std.mem.replace(mut st.ix, .None))
+    match move try threadhop.index.Index.open_reader(st.path) {
+        .Ok(ix) => close_ix(std.mem.replace(mut st.ix, .Some(ix))),
+        .Err(e) => s.notes.push("The index is not available yet (${e})."),
+    }
+}
+
+/// Runs the queued requests except `Copy`, whose texts it returns for the window to put on
+/// the clipboard. A busy cache (the writer committing) is retried.
+pub fn Store.serve(mut st: Store, mut s: State) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let copies: Vec<str> = []
+    let rounds: u64 = 0
+    while !s.pending.is_empty() && rounds < 8 {
+        rounds += 1
+        for r in s.take_pending() {
+            match r {
+                .Copy { text } => copies.push(text.clone()),
+                .Refresh => {
+                    st.refresh(mut s)
+                    if s.status == "Refreshing…" { s.status = "Index refreshed" }
+                    s.pending.push(.Sessions)
+                }
+                _ => st.run_retrying(mut s, r),
+            }
+        }
+    }
+    copies
+}
+
+fn Store.run_retrying(mut st: Store, mut s: State, r: Req) needs { std.sys.Fs, std.sys.Clock } {
+    let taken = std.mem.replace(mut st.ix, .None)
+    match move taken {
+        .None => {
+            if r is .Sessions { s.set_sessions([]) }
+        }
+        .Some(ix) => {
+            for attempt in 0..40 {
+                match try run(mut ix, mut s, r) {
+                    .Ok(_) => break,
+                    .Err(e) => {
+                        if e is .Busy && attempt < 39 { std.sys.Clock.sleep(std.time.millis(25)); continue }
+                        s.status = "Index error: ${e}"
+                        break
+                    }
+                }
+            }
+            close_ix(std.mem.replace(mut st.ix, .Some(ix)))
+        }
+    }
+}
+
+/// One request against an open cache.
+pub fn run(mut ix: threadhop.index.Index, mut s: State, r: Req) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match r {
+        .Sessions => s.set_sessions(load_sessions(mut ix)?),
+        .Turns { session } => s.set_turns(session, load_turns(mut ix, session)?),
+        .Events { session, turn } => s.set_events(session, turn, load_events(mut ix, session, turn)?),
+        .Search { query } => {
+            let (words, _) = threadhop.tools.find.parse_query(query)
+            if words.is_empty() {
+                s.status = "Search needs letters or digits"
+            } else {
+                s.set_hits(query, search(mut ix, query)?)
+            }
+        }
+        .Copy { .. } | .Refresh => (),
+    }
+}
+
+/// Sessions newest first, with their short addresses and titles (or first prompts).
+pub fn load_sessions(mut ix: threadhop.index.Index) -> Vec<SessionRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (list, _) = ix.list_sessions("", "", "", SESSION_CAP)?
+    let out: Vec<SessionRow> = []
+    for se in list {
+        let title = if se.title.is_empty() { ix.first_prompt(se.id)? } else { se.title.clone() }
+        out.push(SessionRow {
+            id: se.id.clone(),
+            short: ix.short_id(se.id)?,
+            harness: se.harness.name(),
+            cwd: se.cwd.clone(),
+            project: threadhop.adapters.basename(se.cwd),
+            title: threadhop.model.clip(threadhop.tools.first_text_line(title), 200),
+            updated_at: se.updated_at.clone(),
+            turns: se.turn_count,
+        })
+    }
+    out
+}
+
+pub fn load_turns(mut ix: threadhop.index.Index, session: str) -> Vec<TurnRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<TurnRow> = []
+    for t in ix.turns(session)? { out.push(TurnRow { n: t.n, started_at: t.started_at.clone(), line: t.outline_line.clone() }) }
+    out
+}
+
+pub fn load_events(mut ix: threadhop.index.Index, session: str, turn: u64) -> Vec<EventRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<EventRow> = []
+    for e in ix.events_span(session, turn, 1, turn)? {
+        out.push(EventRow { turn: e.turn, n: e.n, kind: e.kind, ts: e.ts.clone(), tool: e.tool.clone(), is_error: e.is_error, text: e.text.clone() })
+    }
+    out
+}
+
+/// The same BM25 ranking `find` uses, over every session.
+pub fn search(mut ix: threadhop.index.Index, query: str) -> Vec<HitRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (words, phrases) = threadhop.tools.find.parse_query(query)
+    if words.is_empty() { return [] }
+    let ids = threadhop.tools.find.rank(mut ix, words.view_of(), phrases.view_of(), threadhop.index.EventFilter {}, HIT_CAP)?
+    let shorts: Map<str, str> = Map.new()
+    let out: Vec<HitRow> = []
+    for h in ix.hits(ids.view_of())? {
+        let e = h.event
+        let short = match shorts.get_view(e.session) {
+            .Some(v) => v.to_owned(),
+            .None => { let v = ix.short_id(e.session)?; shorts.insert(e.session.clone(), v.clone()); v }
+        }
+        let source = if e.kind == .ToolCall { threadhop.model.first_line(e.text) } else { e.text.clone() }
+        out.push(HitRow {
+            session: e.session.clone(),
+            short,
+            turn: e.turn,
+            n: e.n,
+            label: threadhop.tools.kind_label(e),
+            harness: h.harness.clone(),
+            ts: e.ts.clone(),
+            project: threadhop.adapters.basename(h.cwd),
+            snippet: threadhop.render.snippet(source, words.view_of(), 160),
+        })
+    }
+    out
+}

@@ -1,0 +1,122 @@
+namespace threadhop.ui
+
+// The window's draw and key bindings, stepped headless (`ui.FakeShell`, no GPU): keys and
+// clicks reach `update` and change the selection the way the view model tests expect.
+
+fn arow(id: str, harness: str, cwd: str) -> SessionRow {
+    SessionRow { id: id.clone(), short: id[0..8].clone(), harness: harness.clone(), cwd: cwd.clone(), project: threadhop.adapters.basename(cwd), title: "title of ${id}", updated_at: "", turns: 2 }
+}
+
+fn aev(n: u64, kind: threadhop.model.Kind, err: bool) -> EventRow {
+    EventRow { turn: 2, n, kind, ts: "", tool: if kind == .ToolCall || kind == .ToolResult { "Bash" } else { "" }, is_error: err, text: "line one of ${n}\nline two" }
+}
+
+fn app_state() -> State {
+    let s = State {}
+    s.set_sessions([arow("aaaaaaaa-1", "claude", "/w/threadhop"), arow("bbbbbbbb-2", "codex", "/w/web")])
+    let _ = s.take_pending()
+    s.set_turns("aaaaaaaa-1", [TurnRow { n: 1, started_at: "", line: "\"first\"" }, TurnRow { n: 2, started_at: "", line: "\"second\"  Bash ✗" }])
+    let _ = s.take_pending()
+    s.set_events("aaaaaaaa-1", 2, [aev(1, .Prompt, false), aev(2, .ToolCall, false), aev(3, .ToolResult, true), aev(4, .Reply, false)])
+    s
+}
+
+fn on_app(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move m, mut c)
+    move c
+}
+
+fn key(mut w: ui.Scene<Msg>, mut s: State, k: ui.KeyIn) {
+    w.input_with(mut s, .Key { key: k }, draw, on_app)
+}
+
+fn ch(c: u32) -> ui.KeyIn { ui.KeyIn.Char { ch: c } }
+
+test "keys move the selection, switch panes, filter kinds and copy addresses" {
+    let s = app_state()
+    let w = ui.Scene.open<Msg>(64, 1360.0, 840.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    key(mut w, mut s, ch('j'))
+    assert s.session_id() == "bbbbbbbb-2"
+    assert s.take_pending() == [Req.Turns { session: "bbbbbbbb-2" }]
+    key(mut w, mut s, .Up)
+    assert s.session_id() == "aaaaaaaa-1"
+    key(mut w, mut s, .Tab)
+    assert s.focus == .Turns
+    key(mut w, mut s, ch('l'))
+    assert s.focus == .Events
+    key(mut w, mut s, ch('j'))
+    key(mut w, mut s, ch('j'))
+    assert sel_n(s) == 3
+    key(mut w, mut s, .Space)
+    assert s.is_expanded(3)
+    let _ = s.take_pending()
+    key(mut w, mut s, ch('y'))
+    assert s.take_pending() == [Req.Copy { text: "aaaaaaaa/t2.e3" }]
+    key(mut w, mut s, ch('5'))
+    assert !s.kinds[kind_ix(.ToolResult)]
+    assert s.visible.len() == 3
+    key(mut w, mut s, ch('0'))
+    assert s.visible.len() == 4
+    key(mut w, mut s, .Escape)
+    key(mut w, mut s, .Tab)
+    assert s.focus == .Sessions
+}
+
+test "clicking a row selects it, and clicking an address copies it" {
+    let s = app_state()
+    let w = ui.Scene.open<Msg>(64, 1360.0, 840.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let sessions = ui.key("root").child("body").child("main").child("sessions")
+    let .Some(r) = w.rect_of(sessions.index(1)) else { assert false; return }
+    w.input_with(mut s, .Down { x: r.x + 20.0, y: r.y + 10.0 }, draw, on_app)
+    w.input_with(mut s, .Up { x: r.x + 20.0, y: r.y + 10.0 }, draw, on_app)
+    assert s.session_id() == "bbbbbbbb-2"
+    assert s.focus == .Sessions
+    let _ = s.take_pending()
+    // Back to the first session, then copy its turn's address by clicking the event's label.
+    s.select_session(0)
+    let _ = s.take_pending()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let events = ui.key("root").child("body").child("main").child("events")
+    let list = events.child("list-t2-0")
+    let .Some(a) = w.rect_of(list.index(2).child("h").child("a")) else { assert false; return }
+    w.input_with(mut s, .Down { x: a.x + 4.0, y: a.y + 4.0 }, draw, on_app)
+    w.input_with(mut s, .Up { x: a.x + 4.0, y: a.y + 4.0 }, draw, on_app)
+    assert s.take_pending() == [Req.Copy { text: "aaaaaaaa/t2.e3" }]
+}
+
+test "slash focuses the search field and enter in it runs the search" {
+    let s = app_state()
+    let w = ui.Scene.open<Msg>(64, 1360.0, 840.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    key(mut w, mut s, ch('/'))
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Typed letters go into the field, not to the j/k bindings.
+    w.input_with(mut s, .Commit { text: "jk flaky" }, draw, on_app)
+    assert s.query == "jk flaky"
+    assert s.session_id() == "aaaaaaaa-1"
+    key(mut w, mut s, .Enter)
+    assert s.take_pending() == [Req.Search { query: "jk flaky" }]
+}
+
+test "the empty and loaded frames lay out without overflowing the window" {
+    let empty = State { loaded: true }
+    let w = ui.Scene.open<Msg>(64, 1360.0, 840.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(empty, mut sh, ui.OutlineText {}, draw)
+    let .Some(e) = w.rect_of(ui.key("root").child("body").child("main").child("sessions").child("empty")) else { assert false; return }
+    assert e.w > 0.0
+    let s = app_state()
+    s.set_hits("q", [HitRow { session: "aaaaaaaa-1", short: "aaaaaaaa", turn: 2, n: 3, label: "tool_result Bash ✗", harness: "claude", ts: "", project: "threadhop", snippet: "FAIL" }])
+    let w2 = ui.Scene.open<Msg>(64, 1360.0, 840.0)
+    let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let .Some(res) = w2.rect_of(ui.key("root").child("body").child("results-wrap").child("results")) else { assert false; return }
+    assert res.y + res.h <= 840.0
+    let .Some(st) = w2.rect_of(ui.key("root").child("status")) else { assert false; return }
+    assert st.y + st.h <= 840.5
+}

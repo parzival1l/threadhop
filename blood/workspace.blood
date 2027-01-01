@@ -1,0 +1,6 @@
+/// The ThreadHop Blood workspace: the MCP server package (`.`) and the desktop UI (`src/ui`),
+/// kept apart so the server binary links no GPU or windowing libraries.
+Workspace {
+    members: [".", "src/ui"]
+    toolchain: "0.0.28"
+}

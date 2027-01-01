@@ -1,6 +1,5 @@
 Package {
     name: "threadhop"
     version: "0.1.0"
-    toolchain: "0.0.28"
     deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }, Dep { name: "mcp", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }]
 }
