@@ -9,6 +9,7 @@ namespace threadhop.index
 /// Fails with `Mismatch` when the cache was built by another schema version.
 pub fn Index.open_reader(path: str) -> Index needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(path)?
+    db.set_busy_timeout(std.time.millis(BUSY_TIMEOUT_MS))
     let version = match try db.query("PRAGMA user_version") {
         .Ok(rs) => cell_i64(rs, 0, 0),
         .Err(e) => { bsqlite.Database.close(move db); fail e }

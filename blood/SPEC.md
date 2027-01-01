@@ -147,7 +147,9 @@ a1b2c3d4/t40.e13  tool_result Bash ✓  42 passed
 
 `$XDG_CACHE_HOME/threadhop/index.db` (default `~/.cache/threadhop/index.db`), opened through Blood's `bsqlite`. The cache can be deleted at any time; the next call rebuilds it.
 
-Only one server process writes the cache. `bsqlite` lets two writers open the same file, so the writer holds `writer.lock`, a small SQLite file beside the cache, with an exclusive lease for its lifetime. A server that cannot take the lock opens the cache read-only, serves from it (it sees the writer's commits) and adds one line saying the newest activity may be missing; it retries the lock at each freshness check and takes over when the writer exits.
+While a server runs, the cache may be deleted, replaced or damaged: before a tool call (at most once a second) the server checks that the file it opened is still there, and an index error other than `Busy` makes it close the connection and open the cache again, deleting and rebuilding it first when it is damaged (the writer only). The call that hit the error is retried once after that.
+
+Only one server process writes the cache. `bsqlite` lets two writers open the same file, so the writer holds `writer.lock`, a small SQLite file beside the cache, with an exclusive lease for its lifetime. The cache is in WAL mode, so readers (other servers, the desktop UI) read while the writer commits, and the writer commits its first 2,000 new events early so an interrupted first build keeps them. A server that cannot take the lock opens the cache read-only, serves from it (it sees the writer's commits) and adds one line saying the newest activity may be missing; it retries the lock at each freshness check and takes over when the writer exits.
 
 ```text
 sources(path PK, harness, size, mtime, offset, inode)        ingest position per file or DB
@@ -184,7 +186,9 @@ The tokenizer must split code text the way people search it: `parseByteRange` al
 | Unknown address | Error naming the nearest valid address (last turn, last event, or the session sharing the longest prefix) |
 | Ambiguous session prefix | Error listing the matching sessions |
 | Result over budget | Cut it and end with the next call to make |
-| Cache corrupt | Delete it and rebuild (a busy cache is never deleted) |
+| Cache corrupt | Delete it and rebuild (a busy cache is never deleted), also when found damaged while the server runs |
+| Cache deleted or replaced while running | Open it again on the next call; the writer rebuilds it |
+| Cache busy (another server commits) | Each statement waits up to 3 s for the lock, and the call retries a few times; a writer that meets a busy cache goes on at its next check and never reports its sources as unreadable |
 | Another server holds the writer lock | Serve read-only from the cache and say so in one result line |
 
 ## Performance targets

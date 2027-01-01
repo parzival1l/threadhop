@@ -29,6 +29,24 @@ pub linear struct Server {
     priv notes: Vec<str> = []
     /// Why the cache could not be opened at all, when it could not.
     priv unavailable: str = ""
+    /// Whether the open failed because another server held the cache busy or was still
+    /// creating it, so waiting a moment may help.
+    priv busy: bool = false
+    /// The inode of the cache file when it was opened; a different one (or none) means the
+    /// cache was deleted or replaced under this server, which then reopens it.
+    priv inode: u64 = 0
+    /// What the last index error asks of the next check.
+    priv repair: Repair = .None
+}
+
+/// How the next check recovers from an index error.
+@derive(Copy, Eq)
+enum Repair {
+    None,
+    /// Close the connection and open the cache again (a failed write can leave it unusable).
+    Reopen,
+    /// The cache is damaged: the writer deletes and rebuilds it; a reader reopens it.
+    Rebuild,
 }
 
 pub fn Server.new(path: str, roots: threadhop.index.Roots) -> Server {
@@ -57,13 +75,63 @@ fn put_index(mut s: Server, move ix: threadhop.index.Index) needs { std.sys.Fs }
     close_index(std.mem.replace(mut s.ix, .Some(ix)))
 }
 
+fn cache_inode(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(st) => st.inode, .Err(_) => 0 }
+}
+
+/// Opens the cache as its reader or writer and records which file it opened.
+fn open_index(mut s: Server) needs { std.sys.Fs } {
+    s.busy = false
+    let opened: Result<threadhop.index.Index, bsqlite.Error> = if s.lock.is_some() {
+        try { .Ok(threadhop.index.Index.open(s.path)?) } catch {
+            std.sys.IoError { kind, .. } => { s.unavailable = "cannot open the session index at ${s.path}: ${kind}"; return }
+            e => .Err(e),
+        }
+    } else {
+        try threadhop.index.Index.open_reader(s.path)
+    }
+    match move opened {
+        .Ok(ix) => { put_index(mut s, move ix); s.inode = cache_inode(s.path) }
+        .Err(e) => {
+            // A reader also waits a moment for a cache the writer is still creating.
+            s.busy = e is .Busy || s.lock.is_none()
+            s.unavailable = if e is .Busy {
+                "the session index is busy: another ThreadHop server is writing it. Try again in a moment."
+            } else if s.lock.is_none() {
+                "the session index is not available yet (${e}): another ThreadHop server holds it and has not built it. Try again in a moment."
+            } else {
+                "cannot open the session index at ${s.path}: ${e}"
+            }
+        }
+    }
+}
+
+/// What an index error asks of the next check.
+fn repair_for(e: bsqlite.Error) -> Repair {
+    if e is .Busy { return .None }
+    if threadhop.index.is_damage(e) { .Rebuild } else { .Reopen }
+}
+
+/// Closes the cache when an error or a replaced file asks for it; the writer deletes a
+/// damaged cache first, so the open that follows rebuilds it.
+fn apply_repair(mut s: Server) needs { std.sys.Fs } {
+    let gone = s.ix.is_some() && cache_inode(s.path) != s.inode
+    if s.repair == .None && !gone { return }
+    close_index(std.mem.replace(mut s.ix, .None))
+    if s.repair == .Rebuild && s.lock.is_some() { threadhop.index.remove_cache(s.path) }
+    s.repair = .None
+}
+
 /// Brings the cache up to date unless that happened less than `THROTTLE_NS` before `now_ns`.
 pub fn Server.check(mut s: Server, now_ns: i64) needs { std.sys.Fs } {
-    if s.checked && now_ns - s.last_ns < THROTTLE_NS && s.ix.is_some() { return }
+    if s.checked && now_ns - s.last_ns < THROTTLE_NS && s.ix.is_some() && s.repair == .None { return }
     s.checked = true
     s.last_ns = now_ns
     s.notes = []
     s.unavailable = ""
+    s.busy = false
+    // A cache deleted, replaced or broken under this server is opened again (and rebuilt).
+    apply_repair(mut s)
     let dir = std.path.parent(s.path) ?? "."
     if s.lock.is_none() {
         match move threadhop.index.WriterLock.acquire(dir) {
@@ -76,25 +144,10 @@ pub fn Server.check(mut s: Server, now_ns: i64) needs { std.sys.Fs } {
             .None => (),
         }
     }
+    if s.ix.is_none() { open_index(mut s) }
     if s.lock.is_none() {
-        if s.ix.is_none() {
-            match move try threadhop.index.Index.open_reader(s.path) {
-                .Ok(ix) => put_index(mut s, move ix),
-                .Err(e) => { s.unavailable = "the session index is not available yet (${e}): another ThreadHop server holds it and has not built it. Try again in a moment." }
-            }
-        }
         s.notes.push(READ_ONLY_NOTE.clone())
         return
-    }
-    if s.ix.is_none() {
-        let opened: Result<threadhop.index.Index, str> = try { .Ok(threadhop.index.Index.open(s.path)?) } catch {
-            std.sys.IoError { kind, .. } => .Err("${kind}"),
-            e => .Err("${e}"),
-        }
-        match move opened {
-            .Ok(ix) => put_index(mut s, move ix),
-            .Err(e) => { s.unavailable = "cannot open the session index at ${s.path}: ${e}"; return }
-        }
     }
     let taken = std.mem.replace(mut s.ix, .None)
     match move taken {
@@ -105,7 +158,13 @@ pub fn Server.check(mut s: Server, now_ns: i64) needs { std.sys.Fs } {
                         s.notes.push(threadhop.model.clip("Note: skipped ${r.errors.len()} unreadable sources, e.g. ${r.errors[0]}", 300))
                     }
                 }
-                .Err(e) => s.notes.push("Note: updating the index failed (${e}); results may be stale."),
+                .Err(e) => {
+                    // Busy: a reader held the cache past the timeout; the next check goes on.
+                    if !(e is .Busy) {
+                        s.notes.push("Note: updating the index failed (${e}); results may be stale. It is reopened on the next call.")
+                        s.repair = repair_for(e)
+                    }
+                }
             }
             put_index(mut s, move ix)
         }
@@ -116,30 +175,56 @@ pub fn Server.check(mut s: Server, now_ns: i64) needs { std.sys.Fs } {
 /// Runs one tool by name on raw JSON arguments.
 pub fn Server.call(mut s: Server, name: str, args: str, now_ns: i64, home: str) -> threadhop.render.Reply needs { std.sys.Fs, std.sys.Clock } {
     s.check(now_ns)
-    let taken = std.mem.replace(mut s.ix, .None)
-    match move taken {
-        .None => threadhop.render.error(if s.unavailable.is_empty() { "the session index is not available" } else { s.unavailable.clone() }),
-        .Some(ix) => {
-            let ctx = threadhop.render.Ctx { now_ns, home: home.clone(), notes: s.notes.clone() }
-            let reply = run_with_retry(mut ix, name, args, ctx)
-            put_index(mut s, move ix)
-            reply
-        }
+    // A cache that another server holds busy while opening it: wait for it a little.
+    for _ in 0..BUSY_RETRIES {
+        if s.ix.is_some() || !s.busy { break }
+        std.sys.Clock.sleep(std.time.millis(BUSY_SLEEP_MS))
+        s.checked = false
+        s.check(now_ns)
     }
-}
-
-/// `dispatch`, retried while the writer holds the cache busy (the tools only read).
-fn run_with_retry(mut ix: threadhop.index.Index, name: str, args: str, ctx: threadhop.render.Ctx) -> threadhop.render.Reply needs { std.sys.Fs, std.sys.Clock } {
-    for attempt in 0..40 {
-        match try dispatch(mut ix, name, args, ctx) {
-            .Ok(r) => return r,
-            .Err(e) => {
-                if e is .Busy && attempt < 39 { std.sys.Clock.sleep(std.time.millis(25)); continue }
-                return threadhop.render.error("index error: ${e}")
+    // An index error (not Busy) gets one repair and one more try within the call.
+    for attempt in 0..2 {
+        let taken = std.mem.replace(mut s.ix, .None)
+        match move taken {
+            .None => return threadhop.render.error(if s.unavailable.is_empty() { "the session index is not available" } else { s.unavailable.clone() }),
+            .Some(ix) => {
+                let ctx = threadhop.render.Ctx { now_ns, home: home.clone(), notes: s.notes.clone() }
+                let res = run_with_retry(mut ix, name, args, ctx)
+                put_index(mut s, move ix)
+                match move res {
+                    .Ok(reply) => return reply,
+                    .Err(e) => {
+                        if e is .Busy { return threadhop.render.error(BUSY_MESSAGE.clone()) }
+                        s.repair = repair_for(e)
+                        if attempt == 1 { return threadhop.render.error("index error: ${e}; the index is reopened on the next call") }
+                        s.checked = false
+                        s.check(now_ns)
+                    }
+                }
             }
         }
     }
-    threadhop.render.error("index busy")
+    threadhop.render.error("the session index is not available")
+}
+
+/// Waits for a busy cache: each statement already waits `BUSY_TIMEOUT_MS`; these retries
+/// cover the moments a lock changes hands.
+const BUSY_RETRIES: u64 = 5
+const BUSY_SLEEP_MS: i64 = 100
+const BUSY_MESSAGE: str = "the session index is busy: another ThreadHop server is writing it. Try again in a moment."
+
+/// `dispatch`, retried while another server holds the cache busy (the tools only read).
+fn run_with_retry(mut ix: threadhop.index.Index, name: str, args: str, ctx: threadhop.render.Ctx) -> Result<threadhop.render.Reply, bsqlite.Error> needs { std.sys.Fs, std.sys.Clock } {
+    for attempt in 0..BUSY_RETRIES {
+        match try dispatch(mut ix, name, args, ctx) {
+            .Ok(r) => return .Ok(r),
+            .Err(e) => {
+                if e is .Busy && attempt + 1 < BUSY_RETRIES { std.sys.Clock.sleep(std.time.millis(BUSY_SLEEP_MS)); continue }
+                return .Err(e)
+            }
+        }
+    }
+    .Err(bsqlite.Error.Busy)
 }
 
 fn bad_args(tool: str, bad: std.json.Bad, fields: str) -> threadhop.render.Reply {

@@ -15,7 +15,7 @@ namespace threadhop.index
 
 /// Bump when the schema, `threadhop.tokens` or the stored outline lines change: an old cache is
 /// deleted and rebuilt.
-pub const SCHEMA_VERSION: i64 = 3
+pub const SCHEMA_VERSION: i64 = 4
 
 const SCHEMA: str = r#"
 CREATE TABLE IF NOT EXISTS sources(
@@ -116,6 +116,19 @@ pub fn Index.open(path: str) -> Index needs { std.sys.Fs } fails { bsqlite.Error
     }
 }
 
+/// How long a statement waits for another connection's lock before failing with `Busy`.
+/// Writer commits are kept short (see `Group`), so a reader normally waits milliseconds.
+pub const BUSY_TIMEOUT_MS: i64 = 3000
+
+/// Deletes the cache at `path` and its side files, for a cache found corrupt. Only the
+/// writer may call it, with its own connection closed.
+pub fn remove_cache(path: str) needs { std.sys.Fs } { remove_db_files(path) }
+
+/// Whether an error means the cache file itself is damaged, so it must be rebuilt.
+pub fn is_damage(e: bsqlite.Error) -> bool {
+    e is .Corrupt || e is .InvalidHeader || e is .Truncated || e is .Mismatch
+}
+
 pub fn Index.close(move ix: Index) needs { std.sys.Fs } {
     let Index { db } = move ix
     bsqlite.Database.close(move db)
@@ -130,6 +143,7 @@ fn remove_db_files(path: str) needs { std.sys.Fs } {
 /// The database at `path` with the current schema, or `.None` when it holds another version.
 fn open_current(path: str, dir: str) -> Option<bsqlite.Database> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_writer(path, dir)?
+    db.set_busy_timeout(std.time.millis(BUSY_TIMEOUT_MS))
     match try prepare_schema(mut db) {
         .Ok(true) => .Some(db),
         .Ok(false) => { bsqlite.Database.close(move db); .None }
@@ -144,6 +158,9 @@ fn prepare_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails {
     if version != 0 { return false }
     let tables = db.query("SELECT count(*) FROM sqlite_master WHERE name IN ('sources', 'events')")?
     if cell_i64(tables, 0, 0) != 0 { return false }
+    // WAL lets readers (other servers, the desktop UI) read while the writer commits; in
+    // rollback mode the writer's lease shuts them out and they see `Busy`.
+    let _ = db.exec("PRAGMA journal_mode=WAL;")?
     let _ = db.exec(SCHEMA)?
     let _ = db.exec("PRAGMA user_version = ${SCHEMA_VERSION};")?
     true
@@ -277,16 +294,24 @@ pub fn Index.ingest(mut ix: Index, path: str, harness: threadhop.model.Harness) 
 // Commits are grouped: each one costs milliseconds and flushes a small FTS segment, so the
 // sources of one refresh share a transaction until it holds `GROUP_EVENTS` new events. Each
 // source runs in its own savepoint inside it, so a source's events, sessions and cursor
-// still apply together or not at all.
+// still apply together or not at all. The first group of a refresh commits after only
+// `FIRST_GROUP_EVENTS`, so a server stopped early in a long first build keeps some progress
+// and other servers see sessions within a moment.
 
 /// New events after which the group transaction commits.
 const GROUP_EVENTS: u64 = 50_000
+/// New events after which a refresh's first group commits.
+const FIRST_GROUP_EVENTS: u64 = 2_000
 
 /// The group transaction, begun lazily before the first write.
 struct Group {
     open: bool = false
     events: u64 = 0
+    /// Groups committed so far.
+    commits: u64 = 0
 }
+
+fn Group.full(g: Group) -> bool { g.events >= if g.commits == 0 { FIRST_GROUP_EVENTS } else { GROUP_EVENTS } }
 
 fn begin_group(mut db: bsqlite.Database, mut g: Group) needs { std.sys.Fs } fails { bsqlite.Error } {
     if g.open { return }
@@ -299,6 +324,7 @@ fn commit_group(mut db: bsqlite.Database, mut g: Group) needs { std.sys.Fs } fai
     if !g.open { return }
     g.open = false
     g.events = 0
+    g.commits += 1
     match try db.exec("COMMIT") {
         .Ok(_) => (),
         .Err(e) => { rollback_group(mut db); fail e }
@@ -714,14 +740,16 @@ pub fn Index.refresh(mut ix: Index, roots: Roots) -> RefreshReport needs { std.s
             let row: Option<SourceRow> = match known.get_view(path) { .Some(r) => Option.Some(r.to_owned()), .None => .None }
             let res: Option<IngestReport> = try { .Some(ingest_row(mut ix.db, path, harness, move row, mut g)?) } catch {
                 std.sys.IoError { kind, .. } => { report.errors.push("${path}: cannot read (${kind})"); .None }
-                e => { report.errors.push("${path}: index error ${e}"); .None }
+                // The cache, not the source, is the problem: stop and let the caller retry
+                // (Busy) or reopen it (anything else).
+                e => { fail e }
             }
             if res is .Some(r) {
                 if r.status != .Unchanged { report.changed += 1 }
                 report.events += r.events
                 report.skipped += r.skipped
             }
-            if g.events >= GROUP_EVENTS { commit_group(mut ix.db, mut g)? }
+            if g.full() { commit_group(mut ix.db, mut g)? }
         }
         commit_group(mut ix.db, mut g)?
         // Sources of a scanned harness that are no longer there.
