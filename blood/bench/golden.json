@@ -1,7 +1,7 @@
 {
   "version": 1,
   "end": "2026-12-31T00:00:00Z",
-  "note": "Positions use ThreadHop addresses: turn and event numbers count from 1, e1 is the prompt. Every term occurs in exactly one main-agent event; absent_terms occur only in content ThreadHop must skip.",
+  "note": "Positions use ThreadHop addresses: turn and event numbers count from 1, e1 is the prompt. Every term occurs in exactly one main-agent event; absent_terms occur only in content ThreadHop must skip; subagent_terms occur only in child_sessions, which tools show only with include_subagents.",
   "sessions": [
     {
       "harness": "claude",
@@ -877,16 +877,6 @@
       "where": "sidechain"
     },
     {
-      "term": "gnarlpith",
-      "harness": "claude",
-      "where": "subagent_file"
-    },
-    {
-      "term": "spindrooke",
-      "harness": "claude",
-      "where": "legacy_agent_file"
-    },
-    {
       "term": "crumplevat",
       "harness": "claude",
       "where": "meta_line"
@@ -912,16 +902,6 @@
       "where": "environment_context"
     },
     {
-      "term": "murgleflint",
-      "harness": "codex",
-      "where": "subagent_rollout"
-    },
-    {
-      "term": "quillborrow",
-      "harness": "opencode",
-      "where": "subagent_session"
-    },
-    {
       "term": "dandertome",
       "harness": "opencode",
       "where": "synthetic_part"
@@ -942,11 +922,6 @@
       "where": "system_message"
     },
     {
-      "term": "wombleflax",
-      "harness": "antigravity",
-      "where": "subagent_conversation"
-    },
-    {
       "term": "snickerbane",
       "harness": "antigravity",
       "where": "backup_only_conversation"
@@ -955,6 +930,135 @@
       "term": "tarnquibble",
       "harness": "antigravity",
       "where": "sdk_hook"
+    }
+  ],
+  "child_sessions": [
+    {
+      "harness": "claude",
+      "id": "9f1c2b7d",
+      "parent": "c0de0a01-5eed-4a11-8b00-000000000001",
+      "parent_turn": 1,
+      "where": "subagent_file",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "claude",
+      "id": "5eedc0de",
+      "parent": "c0de0a01-5eed-4a11-8b00-000000000001",
+      "parent_turn": 1,
+      "where": "legacy_agent_file",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "codex",
+      "id": "0199aa01-5eed-7a11-8b00-0000000000f1",
+      "parent": "0199aa01-5eed-7a11-8b00-000000000001",
+      "parent_turn": 1,
+      "where": "subagent_rollout",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "opencode",
+      "id": "ses_f00d0a0000f1GoldenSubagent",
+      "parent": "ses_f00d0a000001GoldenSessionA",
+      "parent_turn": 1,
+      "where": "subagent_session",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    },
+    {
+      "harness": "antigravity",
+      "id": "a9a90af1-5eed-4a11-8b00-0000000000f1",
+      "parent": "a9a90a01-5eed-4a11-8b00-000000000001",
+      "parent_turn": 1,
+      "where": "subagent_conversation",
+      "turns": [
+        {
+          "n": 1,
+          "kinds": [
+            "prompt",
+            "reply"
+          ]
+        }
+      ]
+    }
+  ],
+  "subagent_terms": [
+    {
+      "term": "gnarlpith",
+      "harness": "claude",
+      "where": "subagent_file",
+      "session": "9f1c2b7d",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "spindrooke",
+      "harness": "claude",
+      "where": "legacy_agent_file",
+      "session": "5eedc0de",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "murgleflint",
+      "harness": "codex",
+      "where": "subagent_rollout",
+      "session": "0199aa01-5eed-7a11-8b00-0000000000f1",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "quillborrow",
+      "harness": "opencode",
+      "where": "subagent_session",
+      "session": "ses_f00d0a0000f1GoldenSubagent",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
+    },
+    {
+      "term": "wombleflax",
+      "harness": "antigravity",
+      "where": "subagent_conversation",
+      "session": "a9a90af1-5eed-4a11-8b00-0000000000f1",
+      "turn": 1,
+      "event": 1,
+      "kind": "prompt"
     }
   ]
 }

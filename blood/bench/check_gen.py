@@ -10,7 +10,8 @@ Checks, per harness present in <home>/manifest.json:
     mode, OpenCode WAL frames left uncheckpointed
   - sessions, turns and events by kind, as read back, equal the manifest counts
   - with golden.json: every term sits at exactly its manifest position and nowhere else,
-    decoy terms are on disk but never in main-agent events, the golden path is named by
+    decoy terms are on disk but never in any event, subagent terms only in their child session
+    (which names the golden parent), the golden path is named by
     exactly K tool calls at the listed positions, and the failed-then-passed command flags
     match; optionally golden.json equals the committed reference
 Stdlib only; independent of the Blood adapters. Exits 1 on the first failed group.
@@ -51,9 +52,15 @@ class Reader:
 
     def __init__(self):
         self.sessions = {}
+        self.children = {}   # subagent sessions, read like the others
+        self.parents = {}    # child ID -> parent session ID
 
     def start(self, sid):
         self.cur = self.sessions.setdefault(sid, [])
+
+    def start_child(self, cid, parent):
+        self.cur = self.children.setdefault(cid, [])
+        self.parents[cid] = parent
 
     def add(self, ev: Ev):
         if ev.kind == "prompt":
@@ -91,65 +98,75 @@ def read_claude(home):
     r = Reader()
     root = os.path.join(home, ".claude", "projects")
     files = [p for p in glob.glob(os.path.join(root, "*", "*.jsonl")) if not os.path.basename(p).startswith("agent-")]
-    decoys = glob.glob(os.path.join(root, "*", "agent-*.jsonl")) + glob.glob(os.path.join(root, "*", "*", "subagents", "*.jsonl"))
-    for p in decoys:
-        for rec in jsonl(p):
-            check(rec.get("isSidechain") is True and rec.get("agentId"), f"{p}: subagent line without isSidechain/agentId")
+    subs = glob.glob(os.path.join(root, "*", "agent-*.jsonl")) + glob.glob(os.path.join(root, "*", "*", "subagents", "*.jsonl"))
     for p in sorted(files):
-        sid = os.path.basename(p)[:-6]
-        r.start(sid)
-        seen, last, call_ids = set(), None, set()  # last = (mid, kind) of the previous text event
-        for rec in jsonl(p):
-            t = rec.get("type")
-            # Only user/assistant records carry content; api-request*, cost-state, ai-title and the
-            # rest are ignored.
-            if t not in ("user", "assistant") or rec.get("isSidechain") or rec.get("isMeta") or rec.get("agentId"):
-                continue
-            check(rec.get("sessionId") == sid, f"{p}: sessionId {rec.get('sessionId')} != file name")
-            u = rec.get("uuid")
-            if u in seen:
-                continue
-            seen.add(u)
-            content = rec["message"]["content"]
-            if t == "user":
-                last = None
-                if isinstance(content, list) and any(b.get("type") == "tool_result" for b in content):
-                    for b in content:
-                        if b.get("type") == "tool_result":
-                            check(b["tool_use_id"] in call_ids, f"{p}: tool_result for unknown tool_use {b['tool_use_id']}")
-                            c = b.get("content")
-                            text = c if isinstance(c, str) else "\n".join(x.get("text", "") for x in c)
-                            r.add(Ev("tool_result", text, is_error=bool(b.get("is_error"))))
-                    continue
-                # A task notification is written by Claude Code, not typed: never a prompt.
-                if rec.get("promptSource") == "system" or (rec.get("origin") or {}).get("kind") == "task-notification":
-                    check("<task-notification>" in str(content), f"{p}: system-originated user line without a task notification")
-                    continue
-                texts = [content] if isinstance(content, str) else [b.get("text", "") for b in content if b.get("type") == "text"]
-                text = strip_tag(strip_tag("\n\n".join(texts), "system-reminder"), "task-notification").strip()
-                if text and not text.startswith("[Request interrupted"):
-                    r.add(Ev("prompt", text))
-                continue
-            mid = rec["message"].get("id")
-            for b in content:
-                bt = b.get("type")
-                if bt in ("text", "thinking"):
-                    kind = "reply" if bt == "text" else "thinking"
-                    text = b.get("text") if bt == "text" else b.get("thinking")
-                    if last == (mid, kind) and r.cur and r.cur[-1][-1].kind == kind:
-                        r.cur[-1][-1].text += "\n\n" + text
-                    else:
-                        r.add(Ev(kind, text))
-                    last = (mid, kind)
-                elif bt == "tool_use":
-                    call_ids.add(b["id"])
-                    inp = b["input"]
-                    paths = [inp[k] for k in ("file_path", "path") if inp.get(k)]
-                    if b["name"] == "Bash":
-                        paths += words_with_slash(inp.get("command", ""))
-                    r.add(Ev("tool_call", b["name"] + " " + json.dumps(inp, ensure_ascii=False), paths))
-                    last = (mid, "tool_call")
+        claude_file(r, p, os.path.basename(p)[:-6], False)
+    # A subagent file is a child session `<agentId>` of the session its lines name.
+    for p in sorted(subs):
+        recs = jsonl(p)
+        for rec in recs:
+            check(rec.get("isSidechain") is True and rec.get("agentId"), f"{p}: subagent line without isSidechain/agentId")
+        parent = recs[0].get("sessionId") if recs else ""
+        check(parent in r.sessions, f"{p}: subagent of unknown session {parent}")
+        r.start_child(os.path.basename(p)[6:-6], parent)
+        claude_file(r, p, parent, True, recs)
     return r
+
+
+def claude_file(r, p, sid, sub, recs=None):
+    if not sub:
+        r.start(sid)
+    seen, last, call_ids = set(), None, set()  # last = (mid, kind) of the previous text event
+    for rec in recs if recs is not None else jsonl(p):
+        t = rec.get("type")
+        # Only user/assistant records carry content; api-request*, cost-state, ai-title and the
+        # rest are ignored. Sidechain lines count only in their own subagent file.
+        if t not in ("user", "assistant") or rec.get("isMeta") or (not sub and (rec.get("isSidechain") or rec.get("agentId"))):
+            continue
+        check(rec.get("sessionId") == sid, f"{p}: sessionId {rec.get('sessionId')} != file name")
+        u = rec.get("uuid")
+        if u in seen:
+            continue
+        seen.add(u)
+        content = rec["message"]["content"]
+        if t == "user":
+            last = None
+            if isinstance(content, list) and any(b.get("type") == "tool_result" for b in content):
+                for b in content:
+                    if b.get("type") == "tool_result":
+                        check(b["tool_use_id"] in call_ids, f"{p}: tool_result for unknown tool_use {b['tool_use_id']}")
+                        c = b.get("content")
+                        text = c if isinstance(c, str) else "\n".join(x.get("text", "") for x in c)
+                        r.add(Ev("tool_result", text, is_error=bool(b.get("is_error"))))
+                continue
+            # A task notification is written by Claude Code, not typed: never a prompt.
+            if rec.get("promptSource") == "system" or (rec.get("origin") or {}).get("kind") == "task-notification":
+                check("<task-notification>" in str(content), f"{p}: system-originated user line without a task notification")
+                continue
+            texts = [content] if isinstance(content, str) else [b.get("text", "") for b in content if b.get("type") == "text"]
+            text = strip_tag(strip_tag("\n\n".join(texts), "system-reminder"), "task-notification").strip()
+            if text and not text.startswith("[Request interrupted"):
+                r.add(Ev("prompt", text))
+            continue
+        mid = rec["message"].get("id")
+        for b in content:
+            bt = b.get("type")
+            if bt in ("text", "thinking"):
+                kind = "reply" if bt == "text" else "thinking"
+                text = b.get("text") if bt == "text" else b.get("thinking")
+                if last == (mid, kind) and r.cur and r.cur[-1][-1].kind == kind:
+                    r.cur[-1][-1].text += "\n\n" + text
+                else:
+                    r.add(Ev(kind, text))
+                last = (mid, kind)
+            elif bt == "tool_use":
+                call_ids.add(b["id"])
+                inp = b["input"]
+                paths = [inp[k] for k in ("file_path", "path") if inp.get(k)]
+                if b["name"] == "Bash":
+                    paths += words_with_slash(inp.get("command", ""))
+                r.add(Ev("tool_call", b["name"] + " " + json.dumps(inp, ensure_ascii=False), paths))
+                last = (mid, "tool_call")
 
 
 # ---------------------------------------------------------------------------
@@ -171,8 +188,9 @@ def read_codex(home):
               f"{p}: file name time != session_meta.timestamp")
         check(p.split(os.sep)[-4:-1] == [m.group(1), m.group(2), m.group(3)], f"{p}: directory date != file name date")
         if meta.get("parent_thread_id") or isinstance(meta.get("source"), dict):
-            continue
-        r.start(meta["id"])
+            r.start_child(meta["id"], meta.get("parent_thread_id") or meta["source"]["subagent"]["thread_spawn"]["parent_thread_id"])
+        else:
+            r.start(meta["id"])
         prompts, user_events, legacy = 0, 0, meta.get("history_mode") == "legacy"
         ordinals = [x.get("ordinal") for x in recs]
         if not legacy:
@@ -293,8 +311,8 @@ def read_opencode_v1(conn, r, path):
         pd = json.loads(data)
         check(not {"id", "messageID", "sessionID"} & set(pd), f"{path}: part data repeats its ids")
         parts.setdefault(mid, []).append(pd)
-    for (sid,) in conn.execute("SELECT id FROM session WHERE parent_id IS NULL ORDER BY id"):
-        r.start(sid)
+    for (sid, parent) in conn.execute("SELECT id, parent_id FROM session ORDER BY id"):
+        r.start(sid) if parent is None else r.start_child(sid, parent)
         for mid, data in conn.execute("SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created, id", (sid,)):
             d = json.loads(data)
             if d["role"] == "user":
@@ -337,8 +355,8 @@ def read_opencode_v2(conn, r):
         d = json.loads(data)
         check(d["type"] == ptype, f"opencode part type column {ptype} != data.type {d['type']}")
         parts.setdefault(mid, []).append(d)
-    for (sid,) in conn.execute("SELECT id FROM session_v2 WHERE parent_id IS NULL ORDER BY id"):
-        r.start(sid)
+    for (sid, parent) in conn.execute("SELECT id, parent_id FROM session_v2 ORDER BY id"):
+        r.start(sid) if parent is None else r.start_child(sid, parent)
         for mid, typ, data in conn.execute("SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq", (sid,)):
             d = json.loads(data)
             check("id" not in d and "type" not in d, f"opencode {mid}: data repeats id/type")
@@ -422,13 +440,14 @@ def read_antigravity(home):
         if depth or parent:
             check(depth == 1 and os.path.exists(os.path.join(root, "brain", parent, ".system_generated", "subagents", f"{cid}.json")),
                   f"{cid}: subagent without parent's subagents/{cid}.json")
-            continue
-        pb = os.path.join(root, "annotations", f"{cid}.pbtxt")
-        check(os.path.exists(pb) and open(pb).read().startswith(f'title: "{title}"'), f"{cid}: annotation missing or title differs")
-        for md in glob.glob(os.path.join(brain, "*.md")):
-            meta = json.load(open(md + ".metadata.json"))
-            check(set(meta) == {"summary", "updatedAt", "requestFeedback", "userFacing"}, f"{md}: metadata keys {set(meta)}")
-        r.start(cid)
+            r.start_child(cid, parent)
+        else:
+            pb = os.path.join(root, "annotations", f"{cid}.pbtxt")
+            check(os.path.exists(pb) and open(pb).read().startswith(f'title: "{title}"'), f"{cid}: annotation missing or title differs")
+            for md in glob.glob(os.path.join(brain, "*.md")):
+                meta = json.load(open(md + ".metadata.json"))
+                check(set(meta) == {"summary", "updatedAt", "requestFeedback", "userFacing"}, f"{md}: metadata keys {set(meta)}")
+            r.start(cid)
         pending = []
         for ln in lines:
             t, src = ln["type"], ln["source"]
@@ -454,6 +473,10 @@ def read_antigravity(home):
                 r.add(Ev("tool_result", ln.get("content", ""), is_error=ln["status"] == "ERROR" or bool(ln.get("error")) or bool(ln.get("exit_code"))))
             elif t in ("SYSTEM_MESSAGE", "CHECKPOINT"):
                 check(src in ("SYSTEM", "SYSTEM_SDK"), f"{cid}: {t} from {src}")
+                # A subagent's delegated task: a message its parent sent.
+                m = re.search(r"\[Message\] \S+ sender=(\S+) \S+ content=(.*)\n</SYSTEM_MESSAGE>", ln.get("content", ""), re.S)
+                if t == "SYSTEM_MESSAGE" and parent and m and m.group(1) == parent:
+                    r.add(Ev("prompt", m.group(2).strip()))
     return r
 
 
@@ -478,11 +501,16 @@ def main(argv=None):
     ap.add_argument("--golden-ref", help="committed golden.json that <home>/golden.json must equal")
     args = ap.parse_args(argv)
     manifest = json.load(open(os.path.join(args.home, "manifest.json")))
-    data = {}
+    data, kids, parents = {}, {}, {}
     for h, want in manifest["harnesses"].items():
         before = len(FAILS)
         r = READERS[h](args.home)
         data[h] = r.sessions
+        kids[h], parents[h] = r.children, r.parents
+        for cid, parent in r.parents.items():
+            check(parent in r.sessions, f"{h}: subagent {cid} of unknown session {parent}")
+        # The manifest counts subagents behind task tools and per-session ones; golden Claude adds a 1.x agent file.
+        check(len(r.children) >= want.get("subagent_sessions", 0), f"{h}: read back {len(r.children)} subagent sessions < manifest {want.get('subagent_sessions')}")
         got = {"sessions": len(r.sessions), "turns": sum(len(t) for t in r.sessions.values()), "by_kind": {k: 0 for k in KINDS}}
         for turns in r.sessions.values():
             for turn in turns:
@@ -491,7 +519,7 @@ def main(argv=None):
         got["events"] = sum(got["by_kind"].values())
         for k in ("sessions", "turns", "events", "by_kind"):
             check(got[k] == want[k], f"{h}: {k} read back {got[k]} != manifest {want[k]}")
-        print(f"{h:12} sessions={got['sessions']} turns={got['turns']} events={got['events']} {'ok' if len(FAILS) == before else 'FAILED'}")
+        print(f"{h:12} sessions={got['sessions']} turns={got['turns']} events={got['events']} subagents={len(r.children)} {'ok' if len(FAILS) == before else 'FAILED'}")
     gpath = os.path.join(args.home, "golden.json")
     if os.path.exists(gpath):
         golden = json.load(open(gpath))
@@ -504,8 +532,8 @@ def main(argv=None):
             except (KeyError, IndexError):
                 return None
 
-        def hits(term):
-            return [(h, sid, ti, ei, ev.kind) for h, ss in data.items() for sid, turns in ss.items()
+        def hits(term, src=data):
+            return [(h, sid, ti, ei, ev.kind) for h, ss in src.items() for sid, turns in ss.items()
                     for ti, turn in enumerate(turns, 1) for ei, ev in enumerate(turn, 1) if term in ev.text]
 
         for s in golden["sessions"]:
@@ -523,7 +551,18 @@ def main(argv=None):
         for a in golden["absent_terms"]:
             if a["harness"] in data:
                 check(raw_contains(args.home, a["harness"], a["term"]), f"decoy {a['term']} ({a['where']}) was never written")
-                check(hits(a["term"]) == [], f"decoy {a['term']} ({a['where']}) reached main-agent events: {hits(a['term'])}")
+                check(hits(a["term"]) == [] and hits(a["term"], kids) == [], f"decoy {a['term']} ({a['where']}) reached events: {hits(a['term'])} {hits(a['term'], kids)}")
+        for cs in golden.get("child_sessions", []):
+            h = cs["harness"]
+            if h in data:
+                turns = kids[h].get(cs["id"])
+                check(turns is not None and parents[h].get(cs["id"]) == cs["parent"] and [[e.kind for e in t] for t in turns] == [t["kinds"] for t in cs["turns"]],
+                      f"golden child session {h}/{cs['id']}: missing, wrong parent or turn shapes differ")
+        for a in golden.get("subagent_terms", []):
+            if a["harness"] in data:
+                check(hits(a["term"]) == [], f"subagent term {a['term']} ({a['where']}) reached main-agent events: {hits(a['term'])}")
+                check(hits(a["term"], kids) == [(a["harness"], a["session"], a["turn"], a["event"], a["kind"])],
+                      f"subagent term {a['term']}: found in children at {hits(a['term'], kids)}")
         for ep in golden["edited_paths"]:
             h = ep["harness"]
             if h not in data:
@@ -542,6 +581,7 @@ def main(argv=None):
                 check(call is not None and call.kind == "tool_call" and fp["command"] in call.text, f"{h}: {phase} call position wrong")
                 check(res is not None and res.kind == "tool_result" and res.is_error == fp[phase]["is_error"], f"{h}: {phase} result flag wrong")
         print(f"golden       {len(golden['terms'])} terms, {len(golden['absent_terms'])} decoys, "
+              f"{len(golden.get('child_sessions', []))} child sessions, {len(golden.get('subagent_terms', []))} subagent terms, "
               f"{len(golden['edited_paths'])} edited paths, {len(golden['fail_then_pass'])} fail-then-pass")
     for m in FAILS[:50]:
         print("FAIL", m)

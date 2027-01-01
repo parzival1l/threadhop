@@ -16,8 +16,9 @@ Every harness writer renders the same harness-neutral model:
 so the event numbering ThreadHop is meant to produce is known for every session:
 e1 is the prompt, then for each step its thinking, reply, tool_call and tool_result,
 in that order. `--events N` counts these events (prompt, thinking, reply, tool_call,
-tool_result) over main-agent sessions only; decoys (subagents, sidechains, injected
-context, backups) come on top and must never be indexed.
+tool_result) over main-agent sessions only. Subagent sessions come on top: ThreadHop indexes
+them as child sessions, hidden unless a tool asks for them (include_subagents). Decoys
+(sidechain copies, injected context, backups) come on top too and must never be indexed.
 
 Outputs besides the history:
   <home>/manifest.json   parameters and per-harness counts (sessions, turns, events by kind)
@@ -791,16 +792,23 @@ def golden_sessions(harness: str, end: int):
     sa.decoys = dict(GOLDEN_DECOYS[harness])
     sub_turn = Turn(a0 + 60_000, f"List the callers of mergeSplit; mention {GOLDEN_DECOYS[harness].get('subagent_file') or GOLDEN_DECOYS[harness].get('subagent_rollout') or GOLDEN_DECOYS[harness].get('subagent_session') or GOLDEN_DECOYS[harness].get('subagent_conversation')}.",
                     [Step(a0 + 65_000, reply="mergeSplit is called from reconcile.go only.")])
-    sub = Session(harness, {"claude": "agent-9f1c2b7d", "codex": "0199aa01-5eed-7a11-8b00-0000000000f1",
-                            "opencode": "ses_f00d0a0000f1GoldenSubagent", "antigravity": "a9a90af1-5eed-4a11-8b00-0000000000f1"}[harness],
-                  p, a0 + 60_000, "", [sub_turn])
+    sub = Session(harness, GOLDEN_SUB_IDS[harness], p, a0 + 60_000, "", [sub_turn])
     set_flags(random.Random(f"golden-sub:{harness}"), sub)
     sa.subagents.append(sub)
     return [sa, sb], {"path": gpath, "match": gpath.rsplit("/", 1)[1], "command": cmd}
 
 
+GOLDEN_SUB_IDS = {"claude": "agent-9f1c2b7d", "codex": "0199aa01-5eed-7a11-8b00-0000000000f1",
+                  "opencode": "ses_f00d0a0000f1GoldenSubagent", "antigravity": "a9a90af1-5eed-4a11-8b00-0000000000f1"}
+# Decoys written into subagent sessions: present only when a tool includes subagents. For each,
+# the child session ThreadHop files it under (Claude: the agent ID without `agent-`).
+GOLDEN_SUB_WHERE = {"subagent_file": "9f1c2b7d", "legacy_agent_file": "5eedc0de", "subagent_rollout": GOLDEN_SUB_IDS["codex"],
+                    "subagent_session": GOLDEN_SUB_IDS["opencode"], "subagent_conversation": GOLDEN_SUB_IDS["antigravity"]}
+
+
 def golden_manifest(sessions_by_h, extras, end_iso):
     terms, shared, paths, fails, sessions, absent = [], [], [], [], [], []
+    children, sub_terms = [], []
     for h, sess in sessions_by_h.items():
         T = GOLDEN_TERMS[h]
         edits = []
@@ -844,18 +852,29 @@ def golden_manifest(sessions_by_h, extras, end_iso):
                                        "opencode": "v1 bash part state.status='completed' with metadata.exit=1",
                                        "antigravity": "agy 1.6 GENERIC exit_code=1 with status='DONE'"}[h]})
         for where, term in GOLDEN_DECOYS[h].items():
-            absent.append({"term": term, "harness": h, "where": where})
+            if where in GOLDEN_SUB_WHERE:
+                # One turn: the delegated task (holding the term) and one reply. Spawned during
+                # turn 1 of golden session A, by no linked tool call.
+                cid = GOLDEN_SUB_WHERE[where]
+                children.append({"harness": h, "id": cid, "parent": GOLDEN_IDS[h][0], "parent_turn": 1, "where": where,
+                                 "turns": [{"n": 1, "kinds": ["prompt", "reply"]}]})
+                sub_terms.append({"term": term, "harness": h, "where": where, "session": cid, "turn": 1, "event": 1, "kind": "prompt"})
+            else:
+                absent.append({"term": term, "harness": h, "where": where})
     return {
         "version": 1,
         "end": end_iso,
         "note": "Positions use ThreadHop addresses: turn and event numbers count from 1, e1 is the prompt. "
-                "Every term occurs in exactly one main-agent event; absent_terms occur only in content ThreadHop must skip.",
+                "Every term occurs in exactly one main-agent event; absent_terms occur only in content ThreadHop must skip; "
+                "subagent_terms occur only in child_sessions, which tools show only with include_subagents.",
         "sessions": sessions,
         "terms": terms,
         "shared_terms": [{"term": GOLDEN_SHARED, "hits": shared}],
         "edited_paths": paths,
         "fail_then_pass": fails,
         "absent_terms": absent,
+        "child_sessions": children,
+        "subagent_terms": sub_terms,
     }
 
 
@@ -1029,9 +1048,18 @@ def claude_tool(tl: Tool, p: Project, rng):
         files = (tl.result or "").split("\n")
         return "Glob", {"pattern": tl.pattern}, {"filenames": files, "durationMs": rng.randrange(5, 90), "numFiles": len(files), "truncated": False}
     if tl.op == "task":
-        return "Task", {"description": tl.desc, "prompt": tl.content, "subagent_type": "general-purpose"}, {
-            "status": "completed", "prompt": tl.content, "content": [{"type": "text", "text": tl.result or ""}], "totalDurationMs": rng.randrange(5000, 90000)}
+        res = {"status": "completed", "prompt": tl.content, "content": [{"type": "text", "text": tl.result or ""}], "totalDurationMs": rng.randrange(5000, 90000)}
+        if tl.sub is not None:
+            res.update(agentId=claude_agent_id(tl.sub)[6:], agentType="general-purpose")
+        return "Task", {"description": tl.desc, "prompt": tl.content, "subagent_type": "general-purpose"}, res
     return "Bash", {"command": tl.cmd, "description": tl.desc}, {"stdout": tl.result, "stderr": "", "interrupted": False, "isImage": False}
+
+
+def claude_agent_id(sub) -> str:
+    """The `agent-<id>` file stem of a subagent: its own when it has one, else from its UUID."""
+    if sub.id.startswith("agent-"):
+        return sub.id
+    return "agent-a" + sub.id.replace("-", "")[-16:]
 
 
 def write_claude(home: str, sessions, rng, stats) -> None:
@@ -1050,7 +1078,7 @@ def write_claude(home: str, sessions, rng, stats) -> None:
         stats.file(path)
         subs = [st.tool.sub for t in s.turns for st in t.steps if st.tool is not None and st.tool.sub is not None]
         for sub in subs + s.subagents:
-            aid = sub.id if sub.id.startswith("agent-") else "agent-" + rid(rng, 8, "0123456789abcdef")
+            aid = claude_agent_id(sub)
             sub.id = s.id  # subagent lines carry the parent's sessionId
             sd = os.path.join(d, s.id, "subagents")
             os.makedirs(sd, exist_ok=True)
@@ -1457,6 +1485,8 @@ def opencode_tool_part(tl: Tool, cid: str, ts: int, rng) -> dict:
         if rng.random() < 0.5:
             state["metadata"] = {"truncated": False}
         timep = {"created": ts, "ran": ts + 50, "completed": ts + 700}
+    if tl.op == "task" and tl.sub is not None and tl.result is not None:
+        state.setdefault("metadata", {})["sessionId"] = tl.sub.id
     return {"type": "tool", "id": cid, "name": name, "state": state, "time": timep}
 
 
@@ -1482,6 +1512,8 @@ def opencode_v1_tool_part(tl: Tool, cid: str, ts: int, rng) -> dict:
     else:
         out = tl.result or "(no output)"
         meta = {"preview": out[:200], "truncated": False} if name == "read" else {"truncated": False}
+        if tl.op == "task" and tl.sub is not None:
+            meta["sessionId"] = tl.sub.id
         state = {"status": "completed", "input": inp, "output": out, "title": tl.path or tl.desc or name, "metadata": meta,
                  "time": {"start": ts + 50, "end": ts + 700}}
     return {"type": "tool", "tool": name, "callID": cid, "state": state}
@@ -1826,8 +1858,13 @@ def ag_lines(s: Session, rng, delegated_by: str = ""):
                 add({"source": "MODEL", "type": "GENERIC", "status": "DONE", "exit_code": (tl.exit or 1) if tl.is_error else 0,
                      "created_at": iso_s(st.ts + 1000), "content": tl.result})
             elif tl is not None and tl.result is not None:
+                content = tl.result
+                if tl.op == "task" and tl.sub is not None:
+                    # agy 1.6: the spawn returns at once, naming the new conversation.
+                    content = (f"Created At: {iso_s(st.ts)}\nCompleted At: {iso_s(st.ts)}\nCreated the following subagent:\n"
+                               + json.dumps({"conversationId": tl.sub.id, "workspaceUris": [f"file://{p.cwd}"]}, indent=2))
                 g = {"source": "MODEL", "type": "GENERIC", "status": "ERROR" if tl.is_error else "DONE", "created_at": iso_s(st.ts + 1000),
-                     "content": tl.result}
+                     "content": content}
                 if tl.is_error:
                     g["error"] = f"command exited with code {tl.exit}" if tl.op == "bash" else "file not found"
                 elif f.get("linux"):

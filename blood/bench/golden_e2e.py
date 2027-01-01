@@ -8,13 +8,18 @@ for all four harnesses with `gen_history.py --golden` into a temporary HOME, sta
 server binary with HOME, XDG_CACHE_HOME and XDG_DATA_HOME pointed inside that directory,
 and asserts each golden fact with `tools/call`:
 
-  - terms: `find query=<term>` returns one hit, at the expected address and kind
+  - terms: `find query=<term>` returns one hit, at the expected address and kind (a
+    tool_result term only with kind=[tool_result]: tool output is left out by default)
   - shared_terms: one hit per harness, at the expected addresses
   - edited_paths: `find path=<match> tool=<edit tool>` returns exactly the k expected calls,
     and the session outline names the edited file on those turns
   - fail_then_pass: `read <turn> tool=<shell tool>` shows the command failing (✗) and then
     passing (✓), and the turn's outline line shows `✗→✓`
-  - absent_terms: `find` returns no hits
+  - absent_terms: `find` returns no hits, also with include_subagents
+  - child_sessions and subagent_terms: a subagent's term is found only with include_subagents,
+    in its child session, marked as a subagent of its parent; the child is left out of the
+    session list unless include_subagents, its outline names its parent, and the parent's
+    outline lists it under the turn that spawned it
   - sessions: `outline` lists each golden session with its harness and cwd (and title where
     the harness stores one); turn counts and per-turn event kinds match the manifest
 
@@ -182,12 +187,18 @@ def check_all(srv, g, c):
         n_ev = sum(len(t["kinds"]) for t in s["turns"])
         c.check(not bad, f"{s['harness']} session {s['key']}: {len(s['turns'])} turns, {n_ev} events with the manifest's kinds", detail)
 
-    # Rare terms: exactly one hit, at the expected address and kind.
+    # Rare terms: exactly one hit, at the expected address and kind. Tool output is searched
+    # only when kind asks for it.
     for t in g["terms"]:
-        hs = hits(srv.tool("find", {"query": t["term"], "limit": 50}))
+        args = {"query": t["term"], "limit": 50}
+        if t["kind"] == "tool_result":
+            hs = hits(srv.tool("find", args))
+            c.check(not hs, f"find {t['term']} without kind -> nothing (tool output is not searched by default)", f"got {hs}")
+            args["kind"] = ["tool_result"]
+        hs = hits(srv.tool("find", args))
         want = (t["session"], t["turn"], t["event"])
         ok = len(hs) == 1 and addr(hs[0], sessions) == want and hs[0][3] == t["kind"]
-        c.check(ok, f"find {t['term']} -> {t['harness']} {t['kind']} t{t['turn']}.e{t['event']}", f"got {hs}")
+        c.check(ok, f"find {t['term']}{' kind=[tool_result]' if 'kind' in args else ''} -> {t['harness']} {t['kind']} t{t['turn']}.e{t['event']}", f"got {hs}")
 
     # Shared terms: one hit in each harness.
     for t in g["shared_terms"]:
@@ -246,10 +257,50 @@ def check_all(srv, g, c):
         ok = any(seg.startswith(tool) and seg.endswith("✗→✓") for seg in line.split("  "))
         c.check(ok, f"outline {h} t{turn} shows {tool} ✗→✓", f"got: {line}")
 
-    # Absent terms: content ThreadHop must skip.
+    # Absent terms: content ThreadHop must skip, subagents included.
     for t in g["absent_terms"]:
         text = srv.tool("find", {"query": t["term"], "limit": 50})
         c.check(not hits(text), f"find {t['term']} -> nothing ({t['harness']} {t['where']})", f"got: {body(text)[:3]}")
+        text = srv.tool("find", {"query": t["term"], "limit": 50, "include_subagents": True, "kind": ["prompt", "reply", "thinking", "tool_call", "tool_result"]})
+        c.check(not hits(text), f"find {t['term']} include_subagents -> nothing ({t['harness']} {t['where']})", f"got: {body(text)[:3]}")
+
+    # Subagents: child sessions, hidden unless asked for.
+    children = g.get("child_sessions", [])
+    shorts = {}
+    full = body(srv.tool("outline", {"limit": 100, "include_subagents": True}))
+    plain = body(srv.tool("outline", {"limit": 100}))
+    for l in full:
+        for x in sessions + children:
+            if x["id"].startswith(l.split("  ")[0]):
+                shorts[x["id"]] = l.split("  ")[0]
+    for t in g.get("subagent_terms", []):
+        hs = hits(srv.tool("find", {"query": t["term"], "limit": 50}))
+        c.check(not hs, f"find {t['term']} -> nothing by default ({t['harness']} {t['where']})", f"got {hs}")
+        text = srv.tool("find", {"query": t["term"], "limit": 50, "include_subagents": True})
+        hs = hits(text)
+        want = (t["session"], t["turn"], t["event"])
+        parent = next((x["parent"] for x in children if x["id"] == t["session"]), "")
+        ok = len(hs) == 1 and addr(hs[0], sessions + children) == want and hs[0][3] == t["kind"] \
+            and f"subagent of {shorts.get(parent, '?')}  " in body(text)[0]
+        c.check(ok, f"find {t['term']} include_subagents -> {t['harness']} child {t['session']} t{t['turn']}.e{t['event']}, marked as a subagent", f"got {body(text)[:2]}")
+    for x in children:
+        cs, ps = shorts.get(x["id"]), shorts.get(x["parent"])
+        name = f"{x['harness']} child {x['id']} of {by_id[x['parent']]['key']}"
+        line = next((l for l in full if cs and l.startswith(cs + "  ")), "")
+        c.check(cs is not None and f"  subagent of {ps}" in line and not any(l.startswith(f"{cs}  ") for l in plain),
+                f"outline lists {name} only with include_subagents, marked with its parent", f"got: {line!r}")
+        head = body(srv.tool("outline", {"address": x["id"]}))
+        c.check(bool(head) and f"  subagent of {ps}" in head[0] and f"  {len(x['turns'])} turn" in head[0], f"outline {name}: the header names the parent", f"got: {head[:1]}")
+        got = {}
+        for h in hits(srv.tool("outline", {"address": f"{x['id']}/t1-{len(x['turns'])}"})):
+            got.setdefault(h[1], []).append(h[3])
+        c.check(got == {t["n"]: t["kinds"] for t in x["turns"]}, f"outline {name}: turn shapes", f"got {got}")
+        read = srv.tool("read", {"address": x["id"]})
+        c.check(any(t["term"] in read for t in g.get("subagent_terms", []) if t["session"] == x["id"]), f"read {name} shows its content", read[:200])
+        pl = srv.tool("outline", {"address": x["parent"], "limit": 100})
+        block = re.search(rf"^\S+/t{x['parent_turn']}  .*\n((?:  .*\n?)*)", "\n".join(body(pl)), re.M)
+        c.check(bool(block) and f"→ sub {cs}  " in block.group(1), f"outline {x['harness']} {by_id[x['parent']]['key']}: t{x['parent_turn']} lists {name}",
+                f"got: {block.group(0) if block else body(pl)[:4]}")
 
 
 def outline_turns(srv, sid):
