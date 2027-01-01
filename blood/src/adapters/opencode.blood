@@ -114,6 +114,7 @@ fn read_db(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { s
 }
 
 /// Which tables a database keeps its sessions in.
+@derive(Copy)
 struct Layout {
     /// v1 `session`/`message`/`part` rather than v2 `session_v2`/`session_message`.
     v1: bool
