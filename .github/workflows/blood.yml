@@ -1,0 +1,57 @@
+name: Blood
+
+# Checks the Blood MCP server in blood/: type check, unit tests, release
+# build, the JSON-RPC end-to-end script, and the golden end-to-end test
+# over synthetic history for all four harnesses. See blood/AGENTS.md.
+
+on:
+  push:
+    branches: [migration/blood]
+  pull_request:
+    paths: ["blood/**", ".github/workflows/blood.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  blood:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: blood
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang, lld and jq
+        run: sudo apt-get update -q && sudo apt-get install -y -q clang lld jq
+
+      - name: Cache the Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" \
+              | sh -s -- --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - run: blood --version
+      - run: blood check
+      - run: blood test
+      - run: blood build threadhop.server.main --release -o target/threadhop
+      - run: tests/e2e.sh target/threadhop
+      - name: Synthetic history matches the formats
+        run: |
+          python3 bench/gen_history.py --home "$RUNNER_TEMP/th-home" --events 20000 --golden
+          python3 bench/check_gen.py --home "$RUNNER_TEMP/th-home" --golden-ref bench/golden.json
+      - run: python3 bench/golden_e2e.py --bin target/threadhop
