@@ -15,7 +15,7 @@ namespace threadhop.index
 
 /// Bump when the schema, `threadhop.tokens` or the stored outline lines change: an old cache is
 /// deleted and rebuilt.
-pub const SCHEMA_VERSION: i64 = 4
+pub const SCHEMA_VERSION: i64 = 5
 
 const SCHEMA: str = r#"
 CREATE TABLE IF NOT EXISTS sources(
@@ -61,12 +61,17 @@ CREATE TABLE IF NOT EXISTS events(
 );
 CREATE INDEX IF NOT EXISTS events_addr ON events(session_id, turn, n);
 CREATE INDEX IF NOT EXISTS events_call ON events(session_id, call_id);
-CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text, content='events', content_rowid='rowid', tokenize='unicode61');
+CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text, tool, content='events', content_rowid='rowid', tokenize='unicode61');
 "#
 
 /// The open cache. Close it with `Index.close`.
 pub linear struct Index {
     db: bsqlite.Database
+    /// Whether a term is very common (see `Index.is_common`), cached per connection.
+    common: Map<str, bool> = Map.new()
+    /// The event count the `common` verdicts were made at.
+    common_at: u64 = 0
 }
 
 /// `$XDG_CACHE_HOME/threadhop/index.db`, else `~/.cache/threadhop/index.db`.
@@ -130,7 +135,7 @@ pub fn is_damage(e: bsqlite.Error) -> bool {
 }
 
 pub fn Index.close(move ix: Index) needs { std.sys.Fs } {
-    let Index { db } = move ix
+    let Index { db, .. } = move ix
     bsqlite.Database.close(move db)
 }
 
@@ -491,7 +496,7 @@ fn apply_batch(mut db: bsqlite.Database, pos: SourcePos, batch: threadhop.adapte
     claim_sessions(mut db, pos.path, batch)?
     for m in batch.sessions { upsert_session(mut db, m, pos)? }
     let ins = db.prepare("INSERT INTO events(session_id, turn, n, kind, ts, tool, paths, is_error, call_id, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
-    let fts = match try db.prepare("INSERT INTO events_fts(rowid, text) VALUES (?, ?)") {
+    let fts = match try db.prepare("INSERT INTO events_fts(rowid, text, tool) VALUES (?, ?, ?)") {
         .Ok(f) => f,
         .Err(e) => { let _ = finish_statement(move ins, mut db); fail e }
     }
@@ -606,7 +611,7 @@ fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut fts: 
         run_statement(mut ins, mut db, [text(ev.session), int(turn), int(n), text(ev.kind.name()), text(ev.ts), text(tool),
             text(paths), int(if ev.is_error { 1 } else { 0 }), text(ev.call_id), text(ev.text)])?
         let rowid = db.last_insert_rowid()
-        run_statement(mut fts, mut db, [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(ev.text))])?
+        run_statement(mut fts, mut db, [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(ev.text)), text(threadhop.tokens.index_text(tool))])?
         tails.insert(ev.session.clone(), Tail { turn, n, rowid, kind: .Some(ev.kind) })
         let bi = turn_buf(mut bufs, mut at, mut sessions, ev.session, turn, n == 1)
         if bufs[bi].complete {
@@ -656,14 +661,15 @@ fn call_tool(mut db: bsqlite.Database, session: str, call_id: str) -> str needs 
 }
 
 fn append_text(mut db: bsqlite.Database, rowid: i64, more: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params("SELECT text FROM events WHERE rowid = ?", [bsqlite.OwnedVal.Int(rowid)])?
+    let rs = db.query_params("SELECT text, tool FROM events WHERE rowid = ?", [bsqlite.OwnedVal.Int(rowid)])?
     let old = cell_str(rs, 0, 0)
+    let tool = cell_str(rs, 0, 1)
     let new = old.clone()
     new.push("\n\n")
     new.push(more)
-    let _ = db.exec_params("INSERT INTO events_fts(events_fts, rowid, text) VALUES ('delete', ?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(old))])?
+    let _ = db.exec_params("INSERT INTO events_fts(events_fts, rowid, text, tool) VALUES ('delete', ?, ?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(old)), text(threadhop.tokens.index_text(tool))])?
     let _ = db.exec_params("UPDATE events SET text = ? WHERE rowid = ?", [text(new), bsqlite.OwnedVal.Int(rowid)])?
-    let _ = db.exec_params("INSERT INTO events_fts(rowid, text) VALUES (?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(new))])?
+    let _ = db.exec_params("INSERT INTO events_fts(rowid, text, tool) VALUES (?, ?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(new)), text(threadhop.tokens.index_text(tool))])?
 }
 
 fn upsert_session(mut db: bsqlite.Database, m: threadhop.adapters.SessionMeta, pos: SourcePos) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -692,9 +698,9 @@ fn upsert_session(mut db: bsqlite.Database, m: threadhop.adapters.SessionMeta, p
 
 /// Drops a session's events (and their FTS rows), turns and session row.
 fn drop_session(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params("SELECT rowid, text FROM events WHERE session_id = ?", [text(id)])?
+    let rs = db.query_params("SELECT rowid, text, tool FROM events WHERE session_id = ?", [text(id)])?
     for r in 0..rs.len() {
-        let _ = db.exec_params("INSERT INTO events_fts(events_fts, rowid, text) VALUES ('delete', ?, ?)", [bsqlite.OwnedVal.Int(cell_i64(rs, r, 0)), text(threadhop.tokens.index_text(cell_str(rs, r, 1)))])?
+        let _ = db.exec_params("INSERT INTO events_fts(events_fts, rowid, text, tool) VALUES ('delete', ?, ?, ?)", [bsqlite.OwnedVal.Int(cell_i64(rs, r, 0)), text(threadhop.tokens.index_text(cell_str(rs, r, 1))), text(threadhop.tokens.index_text(cell_str(rs, r, 2)))])?
     }
     let _ = db.exec_params("DELETE FROM events WHERE session_id = ?", [text(id)])?
     let _ = db.exec_params("DELETE FROM turns WHERE session_id = ?", [text(id)])?
@@ -973,13 +979,19 @@ pub fn Index.count(mut ix: Index, sql: str) -> u64 needs { std.sys.Fs } fails { 
 /// Events matching an FTS5 expression, best BM25 first. Quote user terms before passing them.
 pub fn Index.match_events(mut ix: Index, expr: str, limit: u64) -> Vec<threadhop.model.Event> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = ix.db.query_params(
-        "SELECT e.session_id, e.turn, e.n, e.kind, e.ts, e.tool, e.paths, e.is_error, e.call_id, e.text FROM events_fts JOIN events e ON e.rowid = events_fts.rowid WHERE events_fts MATCH ? ORDER BY bm25(events_fts) LIMIT ?",
+        "SELECT e.session_id, e.turn, e.n, e.kind, e.ts, e.tool, e.paths, e.is_error, e.call_id, e.text FROM events_fts JOIN events e ON e.rowid = events_fts.rowid WHERE events_fts MATCH ? ORDER BY ${BM25} LIMIT ?",
         [text(expr), int(limit)],
     )?
     let out: Vec<threadhop.model.Event> = []
     for r in 0..rs.len() { out.push(event_row(rs, r)) }
     out
 }
+
+/// The BM25 expression `find` ranks by (negative: lower is better). A match in the `tool`
+/// column (the tool name of calls and results, so `find Bash` finds them) weighs a fifth of
+/// one in the text: a name like `exec_command` must not make every shell event a good match
+/// for "command".
+pub const BM25: str = "bm25(events_fts, 1.0, 0.2)"
 
 /// `"term"` with inner quotes doubled: a safe FTS5 phrase for one user term.
 pub fn quote_term(term: str) -> str {

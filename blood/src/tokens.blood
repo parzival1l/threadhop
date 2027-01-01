@@ -86,6 +86,16 @@ pub fn extra_tokens(text: str) -> str {
     out.to_str() ?? ""
 }
 
+/// The lowercase camelCase parts of one query word (`LeaseToken` → `lease token`), or ""
+/// when it has no case boundary. `find` searches such a word as this phrase, which the extra
+/// tokens of `index_text` hold wherever the identifier appears, even inside a longer one.
+pub fn camel_phrase(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..word.len() { if !is_word_byte(word.byte(i)) || word.byte(i) == '_' { return "" } }
+    if !push_camel_parts(word[0..word.len()], mut out) { return "" }
+    out.to_str() ?? ""
+}
+
 /// What to write into the FTS column for `text`: the text plus its extra tokens.
 pub fn index_text(text: str) -> str {
     let extra = extra_tokens(text)

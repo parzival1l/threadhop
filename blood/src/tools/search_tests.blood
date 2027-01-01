@@ -1,0 +1,80 @@
+namespace threadhop.tools
+
+// Regression tests for the search-quality report: each runs `find` the way a client would.
+// Helpers (Conv, corpus, call, addrs, ...) come from common_tests.blood.
+
+test "find: the event with every word is found even when each word alone has over 20,000 hits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-andfirst")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let c = Conv { sid: S1, cwd: "/home/dev/web" }
+        c.prompt("2026-05-01T10:00:00Z", "fill the index")
+        // Short events rank first for one word; the one with both is long, so BM25 puts it
+        // below the 20,000 best events of either word on its own.
+        for i in 0..20500 { c.reply("2026-05-01T10:00:01Z", "ledger ${i}") }
+        for i in 0..20500 { c.reply("2026-05-01T10:00:02Z", "reconciler ${i}") }
+        c.reply("2026-05-01T10:00:03Z", "the ledger reconciler ${std.text.join(Vec.filled(200, "padding words"), " ")}")
+        write_conv(home, c)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let r = call(mut ix, "find", "{\"query\":\"ledger reconciler\"}", home)?
+        assert !r.is_error
+        assert addrs(r.text)[0] == "aaaa0001/t1.e41002"
+    }
+}
+
+test "find: stopwords do not rank, so a natural question finds the answer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let c = Conv { sid: S1, cwd: "/home/dev/web" }
+        c.prompt("2026-05-01T10:00:00Z", "image work")
+        c.reply("2026-05-01T10:00:01Z", "The docker image build breaks for arm64 runners.")
+        for i in 0..5 { c.reply("2026-05-01T10:00:02Z", "why does the build do this on ${i} of them, and why does it not stop?") }
+        write_conv(home, c)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let r = call(mut ix, "find", "{\"query\":\"why does the docker build break on arm64\"}", home)?
+        assert addrs(r.text)[0] == "aaaa0001/t1.e2"
+        // A query of stopwords alone still searches them.
+        assert addrs(call(mut ix, "find", "{\"query\":\"why does\"}", home)?.text).len() == 5
+    }
+}
+
+test "find: a camelCase word finds the identifier inside longer ones" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-camel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let c = Conv { sid: S1, cwd: "/home/dev/web" }
+        c.prompt("2026-05-01T10:00:00Z", "refresh leases")
+        c.reply("2026-05-01T10:00:01Z", "I moved the lease logic into renewLeaseToken so the worker refreshes early.")
+        c.reply("2026-05-01T10:00:02Z", "The token cache and the lease queue are separate.")
+        write_conv(home, c)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let r = call(mut ix, "find", "{\"query\":\"LeaseToken\"}", home)?
+        assert addrs(r.text) == ["aaaa0001/t1.e2"]
+        assert r.text.contains("renewLeaseToken")
+    }
+}
+
+test "find: a tool's name finds its calls and results" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-toolname")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let hits = addrs(call(mut ix, "find", "{\"query\":\"bash\"}", home)?.text)
+        assert hits.len() == 4
+        for a in ["aaaa0001/t1.e3", "aaaa0001/t1.e4", "bbbb0002/t1.e4", "bbbb0002/t1.e5"] { assert hits.contains(a) }
+        // Displayed text stays the stored text.
+        let t = call(mut ix, "read", "{\"address\":\"bbbb0002/t1.e4\"}", home)?.text
+        assert t.contains("\nbbbb0002/t1.e4  tool_call Bash  $ npm test\n{")
+        assert !t.contains("bash")
+    }
+}

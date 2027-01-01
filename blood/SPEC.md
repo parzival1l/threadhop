@@ -87,7 +87,13 @@ a1b2c3d4/t12.e9  reply           2d  threadhop  "The migration now rebuilds the 
 3 hits. Read one with read a1b2c3d4/t12.e7, or see its turn with outline a1b2c3d4/t12.
 ```
 
-**Ranking.** The Blood SQLite engine supports AND-only FTS5 queries. BM25 is a sum of per-term scores, so `find` runs one MATCH per term (each term quoted, at most 20,000 rows per term), adds each event's `bm25()` scores, and orders events by: matched every term, matched more quoted phrases, matched more terms, higher summed score. Filters are SQL `WHERE` clauses on `events` and `sessions`, not FTS5 column filters. Snippets are cut by ThreadHop around the first match, about 160 bytes on one line; a tool call's snippet comes from its one-line abbreviation, or from its input when only the input matches. A query with no letters or digits, or a call with neither query nor filter, is an error.
+**Ranking.** The Blood SQLite engine supports AND-only FTS5 queries. A query's terms are its words, except English stopwords (`the`, `why`, `does`, …), which count only inside quoted phrases unless the query has nothing else; a camelCase word searches as the phrase of its lowercase parts (`LeaseToken` → `"lease token"`, which finds `renewLeaseToken`). `find` fills `limit` hits in passes, skipping events already listed:
+
+1. One AND MATCH over every term and quoted phrase, best `bm25()` first.
+2. With quoted phrases, one AND MATCH over every term.
+3. Per term: BM25 is a sum of per-term scores, so each term runs as its own MATCH (quoted, at most 20,000 rows) and each event's scores are added up. A very common term (in over a fifth of the events and over 5,000 of them, counted once per server) is not scored; it counts as matched where an AND with a scored term finds it. Events are ordered by: matched every term, matched more quoted phrases, matched more terms, higher summed score.
+
+When only very common terms remain and ranking them exceeds the engine's limits, `find` lists the newest events that hold them all. BM25 weighs a match in a tool call's or result's tool name (indexed so `find Bash` finds Bash calls and results) a fifth of one in the text. Filters are plain SQL comparisons on `events` (`kind IN`, `tool = ? COLLATE NOCASE`, `ts >=`, a session ID range), not FTS5 column filters; project, harness and path filters are checked on the rows the MATCH returns, because the engine materializes every match for a function or a `sessions` join and fails on common terms. Snippets are cut by ThreadHop around the first match, about 160 bytes on one line; a tool call's snippet comes from its one-line abbreviation, or from its input when only the input matches. A query with no letters or digits, or a call with neither query nor filter, is an error.
 
 ### outline
 
@@ -156,7 +162,8 @@ sources(path PK, harness, size, mtime, offset, inode)        ingest position per
 sessions(id PK, harness, source_path, cwd, title, started_at, updated_at, turn_count)
 turns(session_id, n, started_at, outline_line, PK(session_id, n))
 events(rowid PK, session_id, turn, n, kind, ts, tool, paths, is_error, call_id, text)
-events_fts(text)  external-content FTS5 over events.text, tokenize = unicode61
+events_fts(text, tool)  external-content FTS5 over events.text and events.tool, tokenize = unicode61
+events_ts         index on events(ts), for find without a query (newest first)
 ```
 
 Harness roots are resolved to absolute paths without symlinks before they are scanned, so one directory yields the same source paths however `$HOME` is spelled (trailing slash, relative, through a symlink). A session belongs to the source that last wrote it (`sessions.source_path`). When a source read from its start writes to a session another source owns (a moved Codex rollout, a copied file), the session is dropped and rebuilt from the new source instead of getting its events twice; when a source read from its cursor meets a session that another source took over, it is read again from its start.
