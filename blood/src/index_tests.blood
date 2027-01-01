@@ -336,6 +336,72 @@ test "refresh discovers sources, files subagents as child sessions and drops van
     }
 }
 
+/// Asserts that every event has exactly one FTS row, in its part's table.
+fn assert_fts_rows(mut ix: Index) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for part in 0..FTS_TABLES.len() {
+        assert ix.count("SELECT count(*) FROM ${FTS_TABLES[part]}_docsize")? == ix.count("SELECT count(*) FROM events WHERE part = ${part}")?
+    }
+}
+
+const CODEX_FIXTURE: str = "tests/fixtures/codex/2026/12/01/rollout-2026-12-01T10-00-00-0199a1b2-0000-7000-8000-000000000001.jsonl"
+
+test "FTS rows held until the group commits survive appends, claims, resets and rollbacks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ix = Index.open(dir.join("index.db")?)?
+        defer Index.close(move ix)
+        // One Claude session in two files: the second one read claims it (dropping the
+        // first one's pending rows, whose reply was appended to in place).
+        let croot = dir.join("claude")?
+        let fixture = std.sys.Fs.read_text(FIXTURE)?
+        let cpaths = ["${croot}/-p1/${SID}.jsonl", "${croot}/-p2/${SID}.jsonl"]
+        for p in cpaths {
+            std.sys.Fs.make_dir_all(std.path.parent(p))?
+            overwrite_file(p, fixture)?
+        }
+        // One Codex session as a plain rollout and a compressed one that resets it.
+        let xroot = dir.join("codex")?
+        std.sys.Fs.make_dir_all("${xroot}/2026/12/01")?
+        std.sys.Fs.make_dir_all("${xroot}/2026/12/02")?
+        let plain = std.sys.Fs.read(CODEX_FIXTURE)?
+        std.sys.Fs.write("${xroot}/2026/12/01/rollout-2026-12-01T10-00-00-0199a1b2-0000-7000-8000-000000000001.jsonl", plain)?
+        let zst = "${xroot}/2026/12/02/rollout-2026-12-02T10-00-00-0199a1b2-0000-7000-8000-000000000001.jsonl.zst"
+        std.sys.Fs.write(zst, std.compress.zstd.compress(plain.view_of()))?
+        let roots = Roots { claude: croot.clone(), codex: xroot.clone() }
+        let r = ix.refresh(roots)?
+        assert r.errors.len() == 0
+        assert ix.session_events(SID)?.len() == 17
+        assert_fts_rows(mut ix)?
+        // Both chunks of the merged reply, once.
+        assert std.text.join(matches(mut ix, "parser")?, ",") == "t1.e6"
+        assert std.text.join(matches(mut ix, "whole")?, ",") == "t1.e6"
+        assert matches(mut ix, "subtracts")?.len() == 1
+        // Next refresh: the last reply continues in both files (an append to a committed row
+        // and, for the file that no longer owns the session, a rollback and a re-read that
+        // drops committed rows), and the compressed rollout grows (a reset of committed rows).
+        let more = r#"{"type":"assistant","uuid":"a-12","parentUuid":"a-11","sessionId":"11111111-aaaa-4bbb-8ccc-000000000001","cwd":"/home/dev/proj","timestamp":"2026-03-01T10:03:02.000Z","message":{"id":"msg_08","role":"assistant","content":[{"type":"text","text":"zebrafinch approved"}]}}"#
+        for p in cpaths { append_file(p, "${more}\n")? }
+        let grown = std.bytes.Bytes.with_capacity(plain.len() + 200)
+        grown.push_bytes(plain.view_of())
+        grown.push_bytes(std.bytes.of_str(r#"{"timestamp":"2026-12-01T10:09:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"zebracodex once more"}]}}
+"#).view_of())
+        std.sys.Fs.write(zst, std.compress.zstd.compress(grown.view_of()))?
+        let r2 = ix.refresh(roots)?
+        assert r2.errors.len() == 0
+        assert ix.session_events(SID)?.len() == 17
+        assert_fts_rows(mut ix)?
+        assert std.text.join(matches(mut ix, "zebrafinch")?, ",") == "t3.e2"
+        assert std.text.join(matches(mut ix, "Reviewed")?, ",") == "t3.e2"
+        assert std.text.join(matches(mut ix, "whole")?, ",") == "t1.e6"
+        assert matches(mut ix, "zebracodex")?.len() == 1
+        assert matches(mut ix, "subtracts")?.len() == 1
+        let r3 = ix.refresh(roots)?
+        assert r3.changed == 0
+        assert_fts_rows(mut ix)?
+    }
+}
+
 test "a corrupt cache is deleted and rebuilt" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("th-index")?

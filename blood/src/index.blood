@@ -347,9 +347,112 @@ struct Group {
     events: u64 = 0
     /// Groups committed so far.
     commits: u64 = 0
+    /// FTS rows written by this group, inserted at commit (see `flush_fts`).
+    adds: Vec<FtsRow> = []
+    /// Index in `adds` of each live pending row, by event rowid.
+    add_at: Map<i64, u64> = Map.new()
+    /// FTS 'delete' commands for rows committed before this group, run at commit before `adds`.
+    dels: Vec<FtsRow> = []
+    /// `adds` and `dels` lengths at `SAVEPOINT source`, and the `adds` entries from before it
+    /// that the source changed: `rollback_source` restores all three.
+    mark_adds: u64 = 0
+    mark_dels: u64 = 0
+    undo: Vec<FtsUndo> = []
+}
+
+// FTS rows wait in the group until it commits, then go in one run per table. bsqlite batches
+// consecutive inserts into one FTS table and flushes the batch as a segment (which may start
+// a merge) before any other statement, read or 'delete' command; inserting each event's row
+// next to its `events` row would flush a segment per event. The rows still commit in the
+// group's transaction, together with their events.
+
+/// One pending FTS row (or 'delete' command): the `part` table, event rowid and indexed columns.
+struct FtsRow {
+    part: u64
+    rowid: i64
+    text: str
+    tool: str
+    /// False once the row's session was dropped before the commit.
+    live: bool = true
+}
+
+struct FtsUndo {
+    at: u64
+    row: FtsRow
 }
 
 fn Group.full(g: Group) -> bool { g.events >= if g.commits == 0 { FIRST_GROUP_EVENTS } else { GROUP_EVENTS } }
+
+/// Queues the FTS row of event `rowid`.
+fn Group.add(mut g: Group, part: u64, rowid: i64, text: str, tool: str) {
+    g.add_at.insert(rowid, g.adds.len())
+    g.adds.push(FtsRow { part, rowid, text: text.clone(), tool: tool.clone() })
+}
+
+/// Keeps `adds[i]` for `rollback_source` before it changes, when it predates the savepoint.
+fn Group.save(mut g: Group, i: u64) {
+    if i >= g.mark_adds { return }
+    let r = FtsRow { part: g.adds[i].part, rowid: g.adds[i].rowid, text: g.adds[i].text.clone(), tool: g.adds[i].tool.clone(), live: g.adds[i].live }
+    g.undo.push(FtsUndo { at: i, row: r })
+}
+
+/// Records the pending FTS state at `SAVEPOINT source`.
+fn Group.mark(mut g: Group) {
+    g.mark_adds = g.adds.len()
+    g.mark_dels = g.dels.len()
+    g.undo.clear()
+}
+
+/// Returns the pending FTS state to the last `mark`, after `ROLLBACK TO source`.
+fn Group.restore(mut g: Group) {
+    let k = g.undo.len()
+    while k > 0 {
+        k -= 1
+        let at = g.undo[k].at
+        g.adds[at] = FtsRow { part: g.undo[k].row.part, rowid: g.undo[k].row.rowid, text: g.undo[k].row.text.clone(), tool: g.undo[k].row.tool.clone(), live: g.undo[k].row.live }
+    }
+    g.undo.clear()
+    g.adds.truncate(g.mark_adds)
+    g.dels.truncate(g.mark_dels)
+    g.add_at.clear()
+    for i in 0..g.adds.len() { if g.adds[i].live { g.add_at.insert(g.adds[i].rowid, i) } }
+}
+
+fn Group.clear_fts(mut g: Group) {
+    g.adds.clear()
+    g.add_at.clear()
+    g.dels.clear()
+    g.undo.clear()
+    g.mark_adds = 0
+    g.mark_dels = 0
+}
+
+/// Runs the group's pending FTS 'delete' commands, then inserts its pending rows, one table
+/// at a time. A rowid deleted here and inserted again (reused, or an appended event) gets its
+/// new row, since every 'delete' names a row committed before the group.
+fn flush_fts(mut db: bsqlite.Database, g: Group) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for part in 0..FTS_TABLES.len() {
+        let t = FTS_TABLES[part]
+        if !g.dels.any(|d| d.part == part) { continue }
+        let st = db.prepare("INSERT INTO ${t}(${t}, rowid, text, tool) VALUES ('delete', ?, ?, ?)")?
+        let res = try {
+            for d in g.dels { if d.part == part { run_statement(mut st, mut db, [bsqlite.OwnedVal.Int(d.rowid), text(d.text), text(d.tool)])? } }
+        }
+        let e = finish_statement(move st, mut db)
+        if res is .Err(x) { fail x }
+        if e is .Some(x) { fail x }
+    }
+    for part in 0..FTS_TABLES.len() {
+        if !g.adds.any(|r| r.live && r.part == part) { continue }
+        let st = db.prepare("INSERT INTO ${FTS_TABLES[part]}(rowid, text, tool) VALUES (?, ?, ?)")?
+        let res = try {
+            for r in g.adds { if r.live && r.part == part { run_statement(mut st, mut db, [bsqlite.OwnedVal.Int(r.rowid), text(r.text), text(r.tool)])? } }
+        }
+        let e = finish_statement(move st, mut db)
+        if res is .Err(x) { fail x }
+        if e is .Some(x) { fail x }
+    }
+}
 
 fn begin_group(mut db: bsqlite.Database, mut g: Group) needs { std.sys.Fs } fails { bsqlite.Error } {
     if g.open { return }
@@ -357,26 +460,30 @@ fn begin_group(mut db: bsqlite.Database, mut g: Group) needs { std.sys.Fs } fail
     g.open = true
 }
 
-/// Commits the group transaction; it is rolled back when COMMIT fails.
+/// Inserts the group's FTS rows and commits the group transaction; it is rolled back when
+/// either fails.
 fn commit_group(mut db: bsqlite.Database, mut g: Group) needs { std.sys.Fs } fails { bsqlite.Error } {
     if !g.open { return }
     g.open = false
     g.events = 0
     g.commits += 1
-    match try db.exec("COMMIT") {
-        .Ok(_) => (),
-        .Err(e) => { rollback_group(mut db); fail e }
+    let res = try {
+        flush_fts(mut db, g)?
+        let _ = db.exec("COMMIT")?
     }
+    g.clear_fts()
+    if res is .Err(e) { rollback_group(mut db); fail e }
 }
 
 fn rollback_group(mut db: bsqlite.Database) needs { std.sys.Fs } {
     if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
 }
 
-fn rollback_source(mut db: bsqlite.Database) needs { std.sys.Fs } {
+fn rollback_source(mut db: bsqlite.Database, mut g: Group) needs { std.sys.Fs } {
     if !db.is_in_transaction() { return }
     let _ = try db.exec("ROLLBACK TO source")
     let _ = try db.exec("RELEASE source")
+    g.restore()
 }
 
 fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harness, move row: Option<SourceRow>, mut g: Group) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
@@ -386,9 +493,10 @@ fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harn
             if row.is_some() {
                 begin_group(mut db, mut g)?
                 let _ = db.exec("SAVEPOINT source")?
+                g.mark()
                 let released = false
-                defer { if !released { rollback_source(mut db) } }
-                forget_source(mut db, path)?
+                defer { if !released { rollback_source(mut db, mut g) } }
+                forget_source(mut db, path, mut g)?
                 let _ = db.exec("RELEASE source")?
                 released = true
             }
@@ -428,9 +536,10 @@ fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harn
     }
     begin_group(mut db, mut g)?
     let _ = db.exec("SAVEPOINT source")?
+    g.mark()
     let released = false
-    defer { if !released { rollback_source(mut db) } }
-    if status == .Reindexed { drop_source_sessions(mut db, path)? }
+    defer { if !released { rollback_source(mut db, mut g) } }
+    if status == .Reindexed { drop_source_sessions(mut db, path, mut g)? }
     let total = IngestReport { status, events: 0, skipped: 0 }
     let from_start = cursor == 0 && state.is_empty()
     loop {
@@ -439,7 +548,8 @@ fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harn
             // Another source took over one of this source's sessions (see `claim_sessions`):
             // read this one again from the start so the session gets all of it.
             let _ = db.exec("ROLLBACK TO source")?
-            drop_source_sessions(mut db, path)?
+            g.restore()
+            drop_source_sessions(mut db, path, mut g)?
             from_start = true
             cursor = 0
             state = ""
@@ -451,7 +561,7 @@ fn ingest_row(mut db: bsqlite.Database, path: str, harness: threadhop.model.Harn
         cursor = batch.cursor
         state = batch.state.clone()
         let pos = SourcePos { path: path.clone(), harness, size, mtime, inode, offset: cursor, state: state.clone(), skipped: prev_skipped }
-        let applied = apply_batch(mut db, pos, batch)?
+        let applied = apply_batch(mut db, pos, batch, mut g)?
         total.events += applied.events
         total.skipped += applied.skipped
         prev_skipped += applied.skipped
@@ -517,16 +627,16 @@ fn owned_elsewhere(mut db: bsqlite.Database, path: str, batch: threadhop.adapter
 /// them instead of following them. A source reachable under a new path (a moved or copied
 /// file) would otherwise add every event a second time. Only called when the source is
 /// read from its start, so the session ends up holding all of it.
-fn claim_sessions(mut db: bsqlite.Database, path: str, batch: threadhop.adapters.Batch) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn claim_sessions(mut db: bsqlite.Database, path: str, batch: threadhop.adapters.Batch, mut g: Group) needs { std.sys.Fs } fails { bsqlite.Error } {
     for id in batch_sessions(batch) {
         let rs = db.query_params("SELECT source_path FROM sessions WHERE id = ?", [text(id)])?
-        if rs.len() > 0 && cell_str(rs, 0, 0) != path { drop_session(mut db, id)? }
+        if rs.len() > 0 && cell_str(rs, 0, 0) != path { drop_session(mut db, id, mut g)? }
     }
 }
 
-fn apply_batch(mut db: bsqlite.Database, pos: SourcePos, batch: threadhop.adapters.Batch) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error } {
-    for id in batch.resets { drop_session(mut db, id)? }
-    claim_sessions(mut db, pos.path, batch)?
+fn apply_batch(mut db: bsqlite.Database, pos: SourcePos, batch: threadhop.adapters.Batch, mut g: Group) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    for id in batch.resets { drop_session(mut db, id, mut g)? }
+    claim_sessions(mut db, pos.path, batch, mut g)?
     for m in batch.sessions { upsert_session(mut db, m, pos)? }
     for l in batch.links {
         if l.child.is_empty() || l.parent.is_empty() { continue }
@@ -534,29 +644,12 @@ fn apply_batch(mut db: bsqlite.Database, pos: SourcePos, batch: threadhop.adapte
             [text(l.child), text(l.parent), text(l.call_id), text(l.agent), text(pos.path)])?
     }
     let ins = db.prepare("INSERT INTO events(session_id, turn, n, kind, ts, tool, paths, is_error, call_id, text, part) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
-    let f0 = match try db.prepare("INSERT INTO ${FTS_TABLES[0]}(rowid, text, tool) VALUES (?, ?, ?)") {
-        .Ok(f) => f,
-        .Err(e) => { let _ = finish_statement(move ins, mut db); fail e }
-    }
-    let f1 = match try db.prepare("INSERT INTO ${FTS_TABLES[1]}(rowid, text, tool) VALUES (?, ?, ?)") {
-        .Ok(f) => f,
-        .Err(e) => { let _ = finish_statement(move ins, mut db); let _ = finish_statement(move f0, mut db); fail e }
-    }
-    let f2 = match try db.prepare("INSERT INTO ${FTS_TABLES[2]}(rowid, text, tool) VALUES (?, ?, ?)") {
-        .Ok(f) => f,
-        .Err(e) => { let _ = finish_statement(move ins, mut db); let _ = finish_statement(move f0, mut db); let _ = finish_statement(move f1, mut db); fail e }
-    }
     let trn = match try db.prepare("INSERT OR REPLACE INTO turns(session_id, n, started_at, outline_line) VALUES (?, ?, ?, ?)") {
         .Ok(t) => t,
-        .Err(e) => {
-            let _ = finish_statement(move ins, mut db); let _ = finish_statement(move f0, mut db)
-            let _ = finish_statement(move f1, mut db); let _ = finish_statement(move f2, mut db)
-            fail e
-        }
+        .Err(e) => { let _ = finish_statement(move ins, mut db); fail e }
     }
-    let res = try insert_events(mut db, mut ins, mut f0, mut f1, mut f2, mut trn, pos, batch)
-    let errs = [finish_statement(move ins, mut db), finish_statement(move f0, mut db), finish_statement(move f1, mut db),
-        finish_statement(move f2, mut db), finish_statement(move trn, mut db)]
+    let res = try insert_events(mut db, mut ins, mut trn, pos, batch, mut g)
+    let errs = [finish_statement(move ins, mut db), finish_statement(move trn, mut db)]
     let report = match res { .Ok(r) => r, .Err(e) => fail e }
     for e in errs { if e is .Some(x) { fail x } }
     report
@@ -612,7 +705,7 @@ struct TurnBuf {
     evs: Vec<threadhop.model.Event>
 }
 
-fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut f0: bsqlite.Statement, mut f1: bsqlite.Statement, mut f2: bsqlite.Statement, mut trn: bsqlite.Statement, pos: SourcePos, batch: threadhop.adapters.Batch) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error } {
+fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut trn: bsqlite.Statement, pos: SourcePos, batch: threadhop.adapters.Batch, mut g: Group) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error } {
     let tails: Map<str, Tail> = Map.new()
     let children: Set<str> = Set.new()
     let calls: Map<str, str> = Map.new()
@@ -630,7 +723,7 @@ fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut f0: b
         }
         let tail = tails.get(ev.session) ?? Tail { turn: 0, n: 0, rowid: 0, kind: .None }
         if ev.append && tail.rowid > 0 && tail.kind is .Some(k) && k == ev.kind {
-            append_text(mut db, tail.rowid, ev.text)?
+            append_text(mut db, tail.rowid, ev.text, mut g)?
             let bi = turn_buf(mut bufs, mut at, mut sessions, ev.session, tail.turn, false)
             // The tail is the newest event of its session, so the last one in a complete buffer.
             if bufs[bi].complete && bufs[bi].evs.len() > 0 {
@@ -661,8 +754,7 @@ fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut f0: b
         run_statement(mut ins, mut db, [text(ev.session), int(turn), int(n), text(ev.kind.name()), text(ev.ts), text(tool),
             text(paths), int(if ev.is_error { 1 } else { 0 }), text(ev.call_id), text(ev.text), int(part)])?
         let rowid = db.last_insert_rowid()
-        let fts_vals = [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(ev.text)), text(threadhop.tokens.tool_token(tool))]
-        if part == 0 { run_statement(mut f0, mut db, fts_vals)? } else if part == 1 { run_statement(mut f1, mut db, fts_vals)? } else { run_statement(mut f2, mut db, fts_vals)? }
+        g.add(part, rowid, threadhop.tokens.index_text(ev.text), threadhop.tokens.tool_token(tool))
         tails.insert(ev.session.clone(), Tail { turn, n, rowid, kind: .Some(ev.kind) })
         let bi = turn_buf(mut bufs, mut at, mut sessions, ev.session, turn, n == 1)
         if bufs[bi].complete {
@@ -716,21 +808,29 @@ fn call_tool(mut db: bsqlite.Database, session: str, call_id: str) -> str needs 
     if rs.len() == 0 { "" } else { cell_str(rs, 0, 0) }
 }
 
-fn append_text(mut db: bsqlite.Database, rowid: i64, more: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Continues event `rowid`'s text with "\n\n" + `more`. A row still pending in the group is
+/// updated in place; a committed one gets a 'delete' of its old row and a new pending row.
+fn append_text(mut db: bsqlite.Database, rowid: i64, more: str, mut g: Group) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params("SELECT text, tool, part FROM events WHERE rowid = ?", [bsqlite.OwnedVal.Int(rowid)])?
     let old = cell_str(rs, 0, 0)
     let tool = cell_str(rs, 0, 1)
-    let t = fts_table(cell_i64(rs, 0, 2))
+    let part = fts_part(cell_i64(rs, 0, 2))
     let new = old.clone()
     new.push("\n\n")
     new.push(more)
-    let _ = db.exec_params("INSERT INTO ${t}(${t}, rowid, text, tool) VALUES ('delete', ?, ?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(old)), text(threadhop.tokens.tool_token(tool))])?
     let _ = db.exec_params("UPDATE events SET text = ? WHERE rowid = ?", [text(new), bsqlite.OwnedVal.Int(rowid)])?
-    let _ = db.exec_params("INSERT INTO ${t}(rowid, text, tool) VALUES (?, ?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(new)), text(threadhop.tokens.tool_token(tool))])?
+    if g.add_at.lookup(rowid) is .Some(i) {
+        g.save(i)
+        g.adds[i].text = threadhop.tokens.index_text(new)
+        return
+    }
+    let token = threadhop.tokens.tool_token(tool)
+    g.dels.push(FtsRow { part, rowid, text: threadhop.tokens.index_text(old), tool: token.clone() })
+    g.add(part, rowid, threadhop.tokens.index_text(new), token)
 }
 
-/// The FTS table of a stored `part`.
-fn fts_table(part: i64) -> str { FTS_TABLES[if part == 1 { 1 } else if part == 2 { 2 } else { 0 }].clone() }
+/// The `FTS_TABLES` index of a stored `part`.
+fn fts_part(part: i64) -> u64 { if part == 1 { 1 } else if part == 2 { 2 } else { 0 } }
 
 fn upsert_session(mut db: bsqlite.Database, m: threadhop.adapters.SessionMeta, pos: SourcePos) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params("SELECT cwd, title, started_at, updated_at, parent_id, agent FROM sessions WHERE id = ?", [text(m.id)])?
@@ -762,27 +862,33 @@ fn upsert_session(mut db: bsqlite.Database, m: threadhop.adapters.SessionMeta, p
     )?
 }
 
-/// Drops a session's events (and their FTS rows), turns and session row.
-fn drop_session(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Drops a session's events (and their FTS rows), turns and session row. Pending FTS rows are
+/// taken out of the group; committed ones get a 'delete' at the group's commit.
+fn drop_session(mut db: bsqlite.Database, id: str, mut g: Group) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params("SELECT rowid, text, tool, part FROM events WHERE session_id = ?", [text(id)])?
     for r in 0..rs.len() {
-        let t = fts_table(cell_i64(rs, r, 3))
-        let _ = db.exec_params("INSERT INTO ${t}(${t}, rowid, text, tool) VALUES ('delete', ?, ?, ?)", [bsqlite.OwnedVal.Int(cell_i64(rs, r, 0)), text(threadhop.tokens.index_text(cell_str(rs, r, 1))), text(threadhop.tokens.tool_token(cell_str(rs, r, 2)))])?
+        let rowid = cell_i64(rs, r, 0)
+        if g.add_at.remove(rowid) is .Some(i) {
+            g.save(i)
+            g.adds[i].live = false
+            continue
+        }
+        g.dels.push(FtsRow { part: fts_part(cell_i64(rs, r, 3)), rowid, text: threadhop.tokens.index_text(cell_str(rs, r, 1)), tool: threadhop.tokens.tool_token(cell_str(rs, r, 2)) })
     }
     let _ = db.exec_params("DELETE FROM events WHERE session_id = ?", [text(id)])?
     let _ = db.exec_params("DELETE FROM turns WHERE session_id = ?", [text(id)])?
     let _ = db.exec_params("DELETE FROM sessions WHERE id = ?", [text(id)])?
 }
 
-fn drop_source_sessions(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn drop_source_sessions(mut db: bsqlite.Database, path: str, mut g: Group) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params("SELECT id FROM sessions WHERE source_path = ?", [text(path)])?
-    for r in 0..rs.len() { drop_session(mut db, cell_str(rs, r, 0))? }
+    for r in 0..rs.len() { drop_session(mut db, cell_str(rs, r, 0), mut g)? }
     let _ = db.exec_params("DELETE FROM links WHERE source_path = ?", [text(path)])?
     let _ = db.exec_params("DELETE FROM sources WHERE path = ?", [text(path)])?
 }
 
-fn forget_source(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    drop_source_sessions(mut db, path)?
+fn forget_source(mut db: bsqlite.Database, path: str, mut g: Group) needs { std.sys.Fs } fails { bsqlite.Error } {
+    drop_source_sessions(mut db, path, mut g)?
 }
 
 // ---------------------------------------------------------------------------
@@ -832,7 +938,13 @@ pub fn Index.refresh(mut ix: Index, roots: Roots) -> RefreshReport needs { std.s
             if seen.contains(p) { continue }
             if known.get_view(p) is .Some(r) { if r.harness == harness.name() { gone.push(p.clone()) } }
         }
-        for p in gone { ix.db.transaction { mut db => forget_source(mut db, p)? }? }
+        for p in gone {
+            ix.db.transaction { mut db =>
+                let fg = Group {}
+                forget_source(mut db, p, mut fg)?
+                flush_fts(mut db, fg)?
+            }?
+        }
     }
     report
 }
