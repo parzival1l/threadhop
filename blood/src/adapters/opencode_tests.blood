@@ -278,14 +278,17 @@ test "discover lists only opencode*.db files" {
     }
 }
 
-test "a database without the v2 tables fails as unknown schema" {
+test "a database with neither the v1 nor the v2 tables fails as unknown schema" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("th-oc")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("opencode.db")?
         exec_db(dir, path, "CREATE TABLE session(id TEXT PRIMARY KEY); CREATE TABLE message(id TEXT PRIMARY KEY);")?
         let res = try read_db_state(path, "")
-        assert res.is_err()
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => assert threadhop.adapters.read_error(e.kind) == "schema unknown",
+        }
     }
 }
 

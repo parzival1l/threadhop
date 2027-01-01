@@ -670,7 +670,7 @@ pub fn Index.refresh(mut ix: Index, roots: Roots) -> RefreshReport needs { std.s
             report.sources += 1
             let row: Option<SourceRow> = match known.get_view(path) { .Some(r) => Option.Some(r.to_owned()), .None => .None }
             let res: Option<IngestReport> = try { .Some(ingest_row(mut ix.db, path, harness, move row, mut g)?) } catch {
-                std.sys.IoError { kind, .. } => { report.errors.push("${path}: cannot read (${kind})"); .None }
+                std.sys.IoError { kind, .. } => { report.errors.push("${path}: ${threadhop.adapters.read_error(kind)}"); .None }
                 e => { report.errors.push("${path}: index error ${e}"); .None }
             }
             if res is .Some(r) {
