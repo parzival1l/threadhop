@@ -16,10 +16,12 @@ pub struct Args {
     pub since: Option<str> = .None
     /// Sessions to list, or a session's last turns to show, 1-100 (default 30).
     pub limit: Option<f64> = .None
+    /// Session list only: also list subagent sessions (hidden by default).
+    pub include_subagents: Option<bool> = .None
 }
 
 pub const DESCRIPTION: str = """
-    Show the shape of sessions without their content. No address: sessions newest first. A session: one line per turn (prompt, tools and files, ✗/✓ outcomes, last reply). A turn or range: one line per event with its size. Addresses are shared by find, outline and read.
+    Show the shape of sessions without their content. No address: sessions newest first (subagent sessions only with include_subagents=true). A session: one line per turn (prompt, tools and files, ✗/✓ outcomes, last reply); a turn that spawned subagents lists them as "→ sub ADDRESS", and a subagent's header names its parent. A turn or range: one line per event with its size. Addresses are shared by find, outline and read.
     Example:
       find query="fts rebuild"  -> a1b2c3d4/t12.e7  tool_call Edit  2d  threadhop  db.py: "…"
       outline address=a1b2c3d4/t12  -> one line per event of turn 12
@@ -34,10 +36,33 @@ fn title_of(mut ix: threadhop.index.Index, s: threadhop.model.Session) -> str ne
     threadhop.model.clip(t, 80)
 }
 
+fn turns_text(n: u64) -> str { if n == 1 { "1 turn" } else { "${n} turns" } }
+
+/// Where a subagent came from: its parent's spawning event address, else the parent session.
+fn parent_address(mut ix: threadhop.index.Index, s: threadhop.model.Session) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p = ix.short_id(s.parent_id)?
+    let (turn, n) = ix.spawn_event(s.parent_id, s.id)?
+    if turn == 0 { p } else { threadhop.model.event_address(p, turn, n) }
+}
+
 fn session_line(mut ix: threadhop.index.Index, s: threadhop.model.Session, short: str, ctx: threadhop.render.Ctx) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let cwd = if s.cwd.is_empty() { "-" } else { threadhop.render.home_path(s.cwd, ctx.home) }
-    let turns = if s.turn_count == 1 { "1 turn" } else { "${s.turn_count} turns" }
-    let line = "${short}  ${s.harness.name()}  ${cwd}  updated ${threadhop.render.age(s.updated_at, ctx.now_ns)} ago  ${turns}  \"${title_of(mut ix, s)?}\""
+    let line = "${short}  ${s.harness.name()}  ${cwd}  updated ${threadhop.render.age(s.updated_at, ctx.now_ns)} ago  ${turns_text(s.turn_count)}  \"${title_of(mut ix, s)?}\""
+    if !s.parent_id.is_empty() {
+        line.push("  subagent of ${parent_address(mut ix, s)?}")
+    } else {
+        let subs = ix.child_count(s.id)?
+        if subs > 0 { line.push(if subs == 1 { "  1 subagent" } else { "  ${subs} subagents" }) }
+    }
+    threadhop.model.clip(line, LINE_MAX)
+}
+
+/// `→ sub 9f8e7d6c  Explore  "review the diff"  4 turns`, after the spawning event's address
+/// when it is known.
+fn child_line(mut ix: threadhop.index.Index, c: threadhop.index.Child, parent_short: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let from = if c.event > 0 { "${threadhop.model.event_address(parent_short, c.turn, c.event)} " } else { "" }
+    let agent = if c.agent.is_empty() { "" } else { "  ${threadhop.model.clip(threadhop.model.first_line(c.agent), 40)}" }
+    let line = "  ${from}→ sub ${ix.short_id(c.session.id)?}${agent}  \"${title_of(mut ix, c.session)?}\"  ${turns_text(c.session.turn_count)}"
     threadhop.model.clip(line, LINE_MAX)
 }
 
@@ -73,9 +98,15 @@ pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) ->
         let _ = page.push(head)
         let from = if s.turn_count > limit { s.turn_count - limit + 1 } else { 1 }
         let turns = ix.turns_range(s.id, from, s.turn_count)?
-        // Newest last: when the page runs out, drop the oldest turns, not the newest.
+        let children = ix.children(s.id)?
+        // Newest last: when the page runs out, drop the oldest turns, not the newest. A turn's
+        // subagents follow it on their own lines and are dropped with it.
         let lines: Vec<str> = []
-        for t in turns { lines.push(threadhop.model.clip("${threadhop.model.turn_address(short, t.n)}  ${t.outline_line}", LINE_MAX)) }
+        for t in turns {
+            let block = threadhop.model.clip("${threadhop.model.turn_address(short, t.n)}  ${t.outline_line}", LINE_MAX)
+            for c in children { if c.turn == t.n { block.push("\n${child_line(mut ix, c, short)?}") } }
+            lines.push(block)
+        }
         let skip: u64 = 0
         let total: u64 = 0
         for l in lines { total += l.len() + 1 }
@@ -93,10 +124,18 @@ pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) ->
     let page = threadhop.render.Page.new(ctx, hint.len() + 1)
     let resume = threadhop.render.Resume { pre: "Cut at the size limit. Continue with: outline ${short}/", to: sp.to, post: "" }
     let cut: Option<str> = .None
+    let children = ix.children(r.session.id)?
+    if !r.session.parent_id.is_empty() {
+        let _ = page.push("${short} is a subagent of ${parent_address(mut ix, r.session)?}")
+    }
     for t in sp.turn..sp.to + 1 {
         let from = if t == sp.turn { first_n } else { 1 }
         for e in ix.events_span(r.session.id, t, from, t)? {
-            if !page.push_tagged(event_line(e, short), e.turn, e.n) { cut = .Some(page.cut(e.turn, e.n, resume)); break }
+            let line = event_line(e, short)
+            for c in children {
+                if c.turn == e.turn && c.event == e.n { line = threadhop.model.clip("${line}  → sub ${ix.short_id(c.session.id)?}", LINE_MAX + 40) }
+            }
+            if !page.push_tagged(line, e.turn, e.n) { cut = .Some(page.cut(e.turn, e.n, resume)); break }
         }
         if cut.is_some() { break }
     }
@@ -110,7 +149,7 @@ fn list_sessions(mut ix: threadhop.index.Index, a: Args, limit: u64, ctx: thread
         since = threadhop.render.parse_since(s, ctx.now_ns) catch { threadhop.render.BadArg { message } => { return threadhop.render.error(message) } }
     }
     let harness = if a.harness is .Some(h) { h.name() } else { "" }
-    let (sessions, total) = ix.list_sessions(a.project ?? "", harness, since, limit)?
+    let (sessions, total) = ix.list_sessions_with(a.project ?? "", harness, since, limit, a.include_subagents ?? false)?
     if sessions.is_empty() {
         let msg = if total == 0 && a.project.is_none() && a.harness.is_none() && a.since.is_none() { "No sessions are indexed yet." } else { "No sessions match these filters." }
         return threadhop.render.Reply { text: threadhop.render.finish(false, [], ctx, [msg]) }
@@ -125,5 +164,6 @@ fn list_sessions(mut ix: threadhop.index.Index, a: Args, limit: u64, ctx: thread
     let n = page.lines.len()
     let last = "${n} of ${total} sessions. See one with outline ${first}."
     if total > n { last.push(" Older ones: raise limit (max 100) or filter with project, harness or since.") }
+    if a.include_subagents != .Some(true) && ix.child_total()? > 0 { last.push(" Subagent sessions are hidden: include_subagents=true lists them.") }
     threadhop.render.Reply { text: threadhop.render.finish(true, page.lines.view_of(), ctx, [last]) }
 }

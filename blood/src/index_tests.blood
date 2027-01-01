@@ -302,19 +302,22 @@ test "events before the first prompt are dropped and counted" {
     }
 }
 
-test "refresh discovers sources, skips subagents and drops vanished files" {
+test "refresh discovers sources, files subagents as child sessions and drops vanished files" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("th-index")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let ix = Index.open(dir.join("index.db")?)?
         defer Index.close(move ix)
         let r = ix.refresh(Roots { claude: "tests/fixtures/claude" })?
-        assert r.sources == 1
-        assert r.changed == 1
-        assert r.events == 17
+        // The session, its subagents/ file, and a 1.x agent file whose parent is unknown (it waits).
+        assert r.sources == 3
+        assert r.changed == 3
+        assert r.events == 19
         assert r.errors.len() == 0
-        assert ix.count("SELECT count(*) FROM sessions")? == 1
-        assert matches(mut ix, "zebraquokka")?.len() == 0
+        assert ix.count("SELECT count(*) FROM sessions")? == 2
+        if ix.session("5678")? is .Some(c) { assert c.parent_id == SID } else { assert false }
+        assert ix.count("SELECT count(*) FROM events WHERE session_id = '5678' AND part = 2")? == 2
+        assert matches(mut ix, "zebraquokka")?.len() == 2
         let again = ix.refresh(Roots { claude: "tests/fixtures/claude" })?
         assert again.changed == 0
         // A root whose file went away.

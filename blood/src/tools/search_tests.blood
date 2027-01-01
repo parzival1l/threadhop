@@ -69,7 +69,11 @@ test "find: a tool's name finds its calls and results" {
         corpus(home)?
         let ix = open_index(home)?
         defer threadhop.index.Index.close(move ix)
-        let hits = addrs(call(mut ix, "find", "{\"query\":\"bash\"}", home)?.text)
+        // Calls by default; results too when kind asks for them.
+        let calls = addrs(call(mut ix, "find", "{\"query\":\"bash\"}", home)?.text)
+        assert calls.len() == 2
+        for a in ["aaaa0001/t1.e3", "bbbb0002/t1.e4"] { assert calls.contains(a) }
+        let hits = addrs(call(mut ix, "find", "{\"query\":\"bash\",\"kind\":[\"tool_call\",\"tool_result\"]}", home)?.text)
         assert hits.len() == 4
         for a in ["aaaa0001/t1.e3", "aaaa0001/t1.e4", "bbbb0002/t1.e4", "bbbb0002/t1.e5"] { assert hits.contains(a) }
         // Displayed text stays the stored text.

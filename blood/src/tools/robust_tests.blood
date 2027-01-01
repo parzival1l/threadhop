@@ -17,7 +17,7 @@ test "since: ages past the epoch, even beyond 64 bits, clamp to it instead of cr
         for since in ["9999999999999999999d", "9223372036854775807s", "9223372036854775808s", "18446744073709551615w"] {
             let r = call(mut ix, "find", "{\"query\":\"gamma\",\"since\":\"${since}\"}", home)?
             assert !r.is_error
-            assert addrs(r.text).len() == 4
+            assert addrs(r.text).len() == 3
             assert !call(mut ix, "outline", "{\"since\":\"${since}\"}", home)?.is_error
         }
     }

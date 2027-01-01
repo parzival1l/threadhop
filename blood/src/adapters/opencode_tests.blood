@@ -93,14 +93,24 @@ test "split layout: order by seq and ordinal, kinds, error flag, subagents and s
         let dir = std.r#test.TempDir.with_prefix("th-oc")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = make_db(dir, "opencode.db", true, SPLIT_ROWS)?
-        let b = read_db_state(path, "")?
+        let all = read_db_state(path, "")?
+        // The subagent session (`parent_id`) is a child session, read first (IDs in order).
+        assert all.sessions.len() == 2
+        assert all.sessions[0].id == "ses_child"
+        assert all.sessions[0].parent == "ses_main"
+        assert all.sessions[1].parent == ""
+        assert all.events[0].session == "ses_child" && all.events[0].text == "SUBAGENT prompt"
+        assert all.events[1].session == "ses_child" && all.events[1].kind == .Reply
+        let b = all.clone()
+        b.events = []
+        for e in all.events { if e.session == "ses_main" { b.events.push(e.clone()) } }
+        assert b.events.len() == all.events.len() - 2
         assert kinds(b) == "prompt thinking tool_call tool_result tool_call tool_result reply prompt reply"
         // The unknown message type and the malformed row.
         assert b.skipped == 2
         assert !b.more
         assert b.resets.len() == 0
-        assert b.sessions.len() == 1
-        let m = b.sessions[0]
+        let m = b.sessions[1]
         assert m.id == "ses_main"
         assert m.cwd == "/home/dev/proj"
         assert m.title == "Fix failing test"
@@ -234,8 +244,8 @@ test "index: a write that only reaches the -wal file is detected" {
         let roots = threadhop.index.Roots { opencode: data.clone() }
         let r1 = ix.refresh(roots)?
         assert r1.errors.len() == 0
-        assert r1.events == 9
-        assert ix.count("SELECT count(*) FROM sessions")? == 1
+        assert r1.events == 11
+        assert ix.count("SELECT count(*) FROM sessions")? == 2
         let before = std.sys.Fs.stat(path)?
         // A live writer: its commits stay in `-wal` while it is open.
         let w = bsqlite.Database.open_writer(path, dir.path())?
@@ -259,7 +269,7 @@ INSERT INTO session_part VALUES ('msg_10', 'ses_main', 0, 'text', NULL, 17961120
         assert s[7] == "t2.e1 prompt  false  [] now commit"
         assert s[9] == "t3.e1 prompt  false  [] and push it"
         assert s[10] == "t3.e2 reply  false  [] Pushed."
-        assert ix.session("ses_child")?.is_none()
+        if ix.session("ses_child")? is .Some(c) { assert c.parent_id == "ses_main" } else { assert false }
     }
 }
 

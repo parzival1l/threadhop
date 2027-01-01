@@ -21,7 +21,13 @@ namespace threadhop.adapters.antigravity
 // - `ERROR_MESSAGE` is an error tool result: it answers the next open call, or stands alone
 //   (no call ID) when no call is open, so the error stays readable and searchable. A `GENERIC`
 //   line with no open call is kept the same way.
-// - `SYSTEM`/`SYSTEM_SDK` lines, `SYSTEM_MESSAGE` and `CHECKPOINT` are ignored.
+// - `SYSTEM`/`SYSTEM_SDK` lines, `SYSTEM_MESSAGE` and `CHECKPOINT` are ignored, except in a
+//   subagent: a `SYSTEM_MESSAGE` its parent sent (`sender=<parent id>`, the delegated task or a
+//   follow-up) and a `SYSTEM` `USER_INPUT` (how older versions wrote the task) are prompts.
+// - Subagents are child sessions: their summaries row has `parent_conversation_id` (or
+//   `nesting_depth > 0`) and `agent_name`; without the database, a first step that is a
+//   message from another conversation marks one. A parent's tool result "Created the
+//   following subagent: {"conversationId": …}" links the `invoke_subagent` call to the child.
 // - A `RUNNING` line is not indexed: reading stops before it until it turns `DONE` or `ERROR`.
 //
 // The file may be rewritten, not only appended. The cursor is the byte after the last line
@@ -30,8 +36,8 @@ namespace threadhop.adapters.antigravity
 // is reset and the whole file is read again, in `step_index` order.
 //
 // Metadata comes from `<root>/conversation_summaries.db` (opened read-only): title, working
-// directory (first `file://` workspace URI), last-modified time. Rows with `nesting_depth > 0`
-// or a parent conversation are subagents: their sources yield nothing. Without the database,
+// directory (first `file://` workspace URI), last-modified time, parent and agent name.
+// Without the database,
 // the title comes from `annotations/<uuid>.pbtxt` and the update time from the file's mtime.
 
 /// Subdirectories of the base root that hold history, in preference order for equal mtimes.
@@ -104,6 +110,8 @@ struct State {
     pending: Vec<str>
     /// The file is not in step order: every read re-reads it whole.
     unordered: bool
+    /// The parent conversation, for a subagent ("" otherwise).
+    parent: str = ""
 }
 
 fn State.fresh() -> State {
@@ -112,7 +120,7 @@ fn State.fresh() -> State {
 
 fn State.decode(s: str) -> Option<State> {
     let p = s.split("\t")
-    if p.len() != 7 || p[0] != "g1" { return .None }
+    if p.len() != 8 || p[0] != "g2" { return .None }
     let last = std.num.parse_i64(p[1]) ?? -2
     let a = std.num.parse_u64(p[2]) ?? 0
     let b = std.num.parse_u64(p[3]) ?? 0
@@ -120,12 +128,12 @@ fn State.decode(s: str) -> Option<State> {
     if last < -1 { return .None }
     let pending: Vec<str> = []
     if !p[5].is_empty() { for id in p[5].split(",") { pending.push(id.clone()) } }
-    .Some(State { last_step: last, fp_start: a, fp_end: b, fp_hash: h, pending, unordered: p[6] == "u" })
+    .Some(State { last_step: last, fp_start: a, fp_end: b, fp_hash: h, pending, unordered: p[6] == "u", parent: p[7].clone() })
 }
 
 fn State.encode(st: State) -> str {
     let u = if st.unordered { "u" } else { "o" }
-    "g1\t${st.last_step}\t${st.fp_start}\t${st.fp_end}\t${st.fp_hash}\t${std.text.join(st.pending, ",")}\t${u}"
+    "g2\t${st.last_step}\t${st.fp_start}\t${st.fp_end}\t${st.fp_hash}\t${std.text.join(st.pending, ",")}\t${u}\t${st.parent}"
 }
 
 // ---------------------------------------------------------------------------
@@ -135,11 +143,7 @@ fn State.encode(st: State) -> str {
 pub fn read(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
     let (sid, root) = locate(src.path)
     let info = conversation_info(root, sid)
-    if info.subagent {
-        // A subagent's own conversation: nothing of it is indexed.
-        return threadhop.adapters.Batch { resets: [sid], cursor: src.size, state: src.state.clone() }
-    }
-    let meta = threadhop.adapters.SessionMeta { id: sid.clone(), cwd: info.cwd.clone(), title: info.title.clone(), updated_at: info.updated_at.clone() }
+    let meta = threadhop.adapters.SessionMeta { id: sid.clone(), cwd: info.cwd.clone(), title: info.title.clone(), updated_at: info.updated_at.clone(), parent: info.parent.clone(), agent: info.agent.clone() }
     if meta.title.is_empty() { meta.title = annotation_title(root, sid) }
     if meta.updated_at.is_empty() {
         match try std.sys.Fs.stat(src.path) {
@@ -148,12 +152,13 @@ pub fn read(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { 
         }
     }
 
-    let out = Out { sid: sid.clone(), events: [], skipped: 0, meta }
+    let out = Out { sid: sid.clone(), events: [], skipped: 0, meta, subagent: info.subagent }
     // Incremental read from the cursor, when the line before it is still the same.
     if src.cursor > 0 && src.cursor <= src.size {
         if State.decode(src.state) is .Some(st) {
             if !st.unordered && st.fp_end == src.cursor && same_line(src.path, st) {
                 let bytes = read_complete(src.path, src.cursor, src.size)?
+                if out.meta.parent.is_empty() { out.meta.parent = st.parent.clone() }
                 if bytes.len() == 0 || process_ordered(bytes.view_of(), src.cursor, mut st, mut out) {
                     return out.batch(move [], st)
                 }
@@ -181,15 +186,21 @@ struct Out {
     events: Vec<threadhop.adapters.NewEvent>
     skipped: u64
     meta: threadhop.adapters.SessionMeta
+    /// The summaries database marks this conversation as a subagent.
+    subagent: bool = false
+    links: Vec<threadhop.adapters.Link> = []
 }
 
 fn Out.batch(o: Out, move resets: Vec<str>, st: State) -> threadhop.adapters.Batch {
+    let s = st.clone()
+    s.parent = o.meta.parent.clone()
     threadhop.adapters.Batch {
         sessions: [o.meta.clone()],
         events: o.events.clone(),
+        links: o.links.clone(),
         resets,
         cursor: st.fp_end,
-        state: st.encode(),
+        state: s.encode(),
         skipped: o.skipped,
     }
 }
@@ -335,6 +346,35 @@ fn handle_record(line: [u8], step: i64, mut st: State, mut out: Out) -> bool fai
     let source = str_field(c, "source")?
     let status = str_field(c, "status")?
     let ts = normalize_ts(str_field(c, "created_at")?)
+    if ty == "SYSTEM_MESSAGE" && source == "SYSTEM" {
+        let (sender, body) = system_message(str_field(c, "content")?)
+        let from = sender[0..sender.find("/") ?? sender.len()].clone()
+        // A message from another conversation as a subagent's first step marks a subagent
+        // even without the summaries database.
+        if out.meta.parent.is_empty() && step == 0 && is_conversation_id(from) && from != out.sid { out.meta.parent = from.clone() }
+        if !out.meta.parent.is_empty() && from == out.meta.parent && !body.is_empty() {
+            st.pending.clear()
+            if !ts.is_empty() {
+                if out.meta.started_at.is_empty() { out.meta.started_at = ts.clone() }
+                if ts > out.meta.updated_at { out.meta.updated_at = ts.clone() }
+            }
+            out.events.push(threadhop.adapters.NewEvent { session: out.sid.clone(), kind: .Prompt, ts, text: body })
+        }
+        return true
+    }
+    if ty == "USER_INPUT" && source == "SYSTEM" && !out.meta.parent.is_empty() {
+        // A subagent's delegated task, as older versions wrote it.
+        let text = clean_prompt(str_field(c, "content")?)
+        if !text.is_empty() {
+            st.pending.clear()
+            if !ts.is_empty() {
+                if out.meta.started_at.is_empty() { out.meta.started_at = ts.clone() }
+                if ts > out.meta.updated_at { out.meta.updated_at = ts.clone() }
+            }
+            out.events.push(threadhop.adapters.NewEvent { session: out.sid.clone(), kind: .Prompt, ts, text })
+        }
+        return true
+    }
     if ty == "CHECKPOINT" || ty == "SYSTEM_MESSAGE" || source == "SYSTEM" || source == "SYSTEM_SDK" { return true }
     if ty != "USER_INPUT" && ty != "PLANNER_RESPONSE" && ty != "GENERIC" && ty != "ERROR_MESSAGE" { return false }
     if !ts.is_empty() {
@@ -387,6 +427,10 @@ fn handle_record(line: [u8], step: i64, mut st: State, mut out: Out) -> bool fai
     }
     let call_id: str = ""
     if !st.pending.is_empty() { call_id = st.pending.remove(0) ?? "" }
+    let child = spawned_child(text)
+    if !child.is_empty() && !call_id.is_empty() {
+        out.links.push(threadhop.adapters.Link { child, parent: sid.clone(), call_id: call_id.clone() })
+    }
     out.events.push(threadhop.adapters.NewEvent {
         session: sid,
         kind: .ToolResult,
@@ -401,6 +445,42 @@ fn handle_record(line: [u8], step: i64, mut st: State, mut out: Out) -> bool fai
 // ---------------------------------------------------------------------------
 // Prompts and tool calls
 // ---------------------------------------------------------------------------
+
+/// The sender and message of a `SYSTEM_MESSAGE` line's content
+/// (`[Message] timestamp=… sender=<id> priority=… content=<text>\n</SYSTEM_MESSAGE>`), or "".
+pub fn system_message(content: str) -> (str, str) {
+    let .Ok(m) = try content.find("[Message] ") else { return ("", "") }
+    let .Ok(s) = try content.find_from(" sender=", m) else { return ("", "") }
+    let a = s + 8
+    let e = a
+    while e < content.len() && content.byte(e) != ' ' && content.byte(e) != '\n' { e += 1 }
+    let sender = content[a..e].clone()
+    let .Ok(c) = try content.find_from(" content=", e) else { return (sender, "") }
+    let end = content.find_from("</SYSTEM_MESSAGE>", c) ?? content.len()
+    (sender, content[c + 9..end].trim())
+}
+
+/// Whether `s` looks like a conversation ID (a UUID).
+fn is_conversation_id(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 { if b != '-' { return false } } else if !std.text.is_ascii_hexdigit(b) { return false }
+    }
+    true
+}
+
+/// The conversation a "Created the following subagent" tool result names, or "".
+pub fn spawned_child(text: str) -> str {
+    if !text.contains("subagent") { return "" }
+    let key = "\"conversationId\": \""
+    let .Ok(k) = try text.find(key) else { return "" }
+    let a = k + key.len()
+    let e = a
+    while e < text.len() && text.byte(e) != '"' { e += 1 }
+    let id = text[a..e].clone()
+    if is_conversation_id(id) { id } else { "" }
+}
 
 /// A USER_INPUT's text without the request tags and the harness metadata blocks.
 pub fn clean_prompt(text: str) -> str {
@@ -545,6 +625,8 @@ struct Info {
     title: str
     cwd: str
     updated_at: str
+    parent: str = ""
+    agent: str = ""
 }
 
 /// The conversation's row in `<root>/conversation_summaries.db`, or empty when the database or
@@ -565,7 +647,7 @@ fn query_info(path: str, sid: str) -> Option<Info> needs { std.sys.Fs } fails { 
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
     let rs = db.query_params(
-        "SELECT title, workspace_uris, last_modified_time, nesting_depth, parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?",
+        "SELECT title, workspace_uris, last_modified_time, nesting_depth, parent_conversation_id, agent_name FROM conversation_summaries WHERE conversation_id = ?",
         [bsqlite.OwnedVal.text(sid)],
     )?
     if rs.len() == 0 { return .None }
@@ -574,6 +656,8 @@ fn query_info(path: str, sid: str) -> Option<Info> needs { std.sys.Fs } fails { 
         title: cell_str(rs, 0, 0).trim(),
         cwd: first_workspace(cell_str(rs, 0, 1)),
         updated_at: normalize_ts(cell_str(rs, 0, 2).replace(" ", "T")),
+        parent: cell_str(rs, 0, 4).trim(),
+        agent: cell_str(rs, 0, 5).trim(),
     })
 }
 

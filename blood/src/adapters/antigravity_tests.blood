@@ -181,12 +181,55 @@ test "read: without the database, the title comes from annotations" {
     }
 }
 
-test "read: a subagent conversation yields nothing" {
+test "read: a subagent conversation is a child session whose delegated task is its first prompt" {
     provide { std.sys.Host } {
         let b = read_all("${logs("${BASE}/antigravity", SUB)}/transcript_full.jsonl")?
-        assert b.events.len() == 0
-        assert b.sessions.len() == 0
-        assert b.resets.len() == 1 && b.resets[0] == SUB
+        assert kinds(b) == "prompt prompt reply"
+        assert b.events[0].text == "Research SUBAGENT how add() is used"
+        assert b.sessions.len() == 1
+        assert b.sessions[0].id == SUB
+        assert b.sessions[0].parent == MAIN
+        assert b.sessions[0].agent == "research"
+    }
+}
+
+test "read: without the database, a first message from another conversation marks a subagent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-agy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${logs(dir.path(), SUB)}/transcript_full.jsonl"
+        let ls: Vec<str> = [
+            "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-01T10:00:00Z sender=${MAIN} priority=MESSAGE_PRIORITY_HIGH content=Count the callers\\n</SYSTEM_MESSAGE>\"}",
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:01Z\",\"content\":\"Two callers.\"}",
+            "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:02Z\",\"content\":\"<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-01T10:00:02Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] restarted\\n</SYSTEM_MESSAGE>\"}",
+            "",
+        ]
+        write_file(path, std.text.join(ls, "\n"))?
+        let b = read_all(path)?
+        assert kinds(b) == "prompt reply"
+        assert b.events[0].text == "Count the callers"
+        assert b.sessions[0].parent == MAIN
+    }
+}
+
+test "read: a parent's tool result naming the created subagent links the call to it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-agy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${logs(dir.path(), MAIN)}/transcript_full.jsonl"
+        let ls: Vec<str> = [
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"go\"}",
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:01Z\",\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{\"Prompt\":\"\\\"look\\\"\"}}]}",
+            "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T10:00:02Z\",\"content\":\"Created the following subagent:\\n{\\n  \\\"conversationId\\\": \\\"${SUB}\\\"\\n}\"}",
+            "",
+        ]
+        write_file(path, std.text.join(ls, "\n"))?
+        let b = read_all(path)?
+        assert kinds(b) == "prompt tool_call tool_result"
+        assert b.links.len() == 1
+        assert b.links[0].child == SUB
+        assert b.links[0].parent == MAIN
+        assert b.links[0].call_id == "s1.0"
     }
 }
 
@@ -218,10 +261,13 @@ test "index: refresh indexes the main conversations only" {
         let r = ix.refresh(threadhop.index.Roots { antigravity: BASE })?
         assert r.errors.len() == 0
         assert r.sources == 3
-        assert ix.count("SELECT count(*) FROM sessions")? == 2
-        assert ix.session(SUB)?.is_none()
+        assert ix.count("SELECT count(*) FROM sessions")? == 3
+        assert ix.count("SELECT count(*) FROM sessions WHERE parent_id = ''")? == 2
+        // The subagent is a child session: its events stay out of the default search table.
+        if ix.session(SUB)? is .Some(sub) { assert sub.parent_id == MAIN; assert sub.turn_count == 2 } else { assert false }
         assert ix.session(BACKUP)?.is_none()
-        assert hits(mut ix, "SUBAGENT")? == 0
+        assert ix.count("SELECT count(*) FROM events_fts WHERE events_fts MATCH 'SUBAGENT'")? == 0
+        assert ix.count("SELECT count(*) FROM events_fts_sub WHERE events_fts_sub MATCH 'SUBAGENT'")? == 3
         assert hits(mut ix, "BACKUP")? == 0
         if ix.session(MAIN)? is .Some(s) {
             assert s.harness == .Antigravity

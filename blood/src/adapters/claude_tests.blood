@@ -252,11 +252,63 @@ test "command_paths finds paths and leaves flags, numbers, URLs and variables" {
     assert command_paths("cat a.b.c/d").len() == 1
 }
 
-test "discover skips subagent files and non-JSONL files" {
+test "discover finds sessions and subagent files, not other files" {
     provide { std.sys.Host } {
         let found = discover("tests/fixtures/claude")
-        assert found.len() == 1
+        assert found.len() == 3
         assert found[0].ends_with("/-home-dev-proj/11111111-aaaa-4bbb-8ccc-000000000001.jsonl")
+        assert found[1].ends_with("/-home-dev-proj/11111111-aaaa-4bbb-8ccc-000000000001/subagents/agent-5678.jsonl")
+        assert found[2].ends_with("/-home-dev-proj/agent-1234abcd.jsonl")
         assert discover("tests/fixtures/does-not-exist").len() == 0
+    }
+}
+
+test "a subagent file is a child session of the session whose directory holds it" {
+    provide { std.sys.Host } {
+        let b = read_all("tests/fixtures/claude/-home-dev-proj/${SID}/subagents/agent-5678.jsonl", "")?
+        assert kinds(b) == "prompt reply"
+        assert b.events[0].session == "5678"
+        assert b.events[0].text == "zebraquokka subagent prompt"
+        assert b.sessions[0].id == "5678"
+        assert b.sessions[0].parent == SID
+        // A 1.x subagent file beside the sessions whose lines name no parent waits.
+        let lone = read_all("tests/fixtures/claude/-home-dev-proj/agent-1234abcd.jsonl", "")?
+        assert lone.events.is_empty() && lone.sessions.is_empty() && lone.cursor == 0
+    }
+}
+
+test "subagents: sidechain lines count in their own file, a main file's result links the call, meta names the agent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-claude-sub")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let main = dir.join("p/${SID}.jsonl")?
+        let sub = dir.join("p/${SID}/subagents/agent-ab12cd34ef.jsonl")?
+        std.sys.Fs.make_dir_all(dir.join("p/${SID}/subagents")?)?
+        let ml: Vec<str> = [
+            r#"{"type":"user","uuid":"u1","sessionId":"S","message":{"role":"user","content":"review it"}}"#,
+            r#"{"type":"assistant","uuid":"a1","message":{"id":"m1","content":[{"type":"tool_use","id":"toolu_9","name":"Agent","input":{"description":"Review","prompt":"look"}}]}}"#,
+            // A sidechain copy in the main file (older versions) is not indexed a second time.
+            r#"{"type":"user","uuid":"s1","isSidechain":true,"agentId":"ab12cd34ef","message":{"role":"user","content":"SIDECOPY"}}"#,
+            r#"{"type":"user","uuid":"u2","toolUseResult":{"status":"completed","agentId":"ab12cd34ef","agentType":"general-purpose"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_9","content":"done"}]}}"#,
+        ]
+        std.sys.write_text(main, "${std.text.join(ml, "\n")}\n")?
+        let mb = read_all(main, "")?
+        assert kinds(mb) == "prompt tool_call tool_result"
+        for e in mb.events { assert !e.text.contains("SIDECOPY") }
+        assert mb.links.len() == 1
+        assert mb.links[0].child == "ab12cd34ef" && mb.links[0].parent == SID && mb.links[0].call_id == "toolu_9"
+        assert mb.links[0].agent == "general-purpose"
+        let sl: Vec<str> = [
+            r#"{"type":"user","uuid":"c1","isSidechain":true,"agentId":"ab12cd34ef","sessionId":"S","message":{"role":"user","content":"look"}}"#,
+            r#"{"type":"assistant","uuid":"c2","isSidechain":true,"agentId":"ab12cd34ef","message":{"id":"m9","content":[{"type":"text","text":"SUBREPLY"}]}}"#,
+        ]
+        std.sys.write_text(sub, "${std.text.join(sl, "\n")}\n")?
+        std.sys.write_text(dir.join("p/${SID}/subagents/agent-ab12cd34ef.meta.json")?, r#"{"agentType":"Explore","toolUseId":"toolu_9"}"#)?
+        let sb = read_all(sub, "")?
+        assert kinds(sb) == "prompt reply"
+        assert sb.sessions[0].id == "ab12cd34ef"
+        assert sb.sessions[0].parent == SID
+        assert sb.sessions[0].agent == "Explore"
+        assert sb.links.len() == 1 && sb.links[0].call_id == "toolu_9"
     }
 }

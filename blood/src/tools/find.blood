@@ -26,7 +26,7 @@ pub struct Args {
     pub project: Option<str> = .None
     /// Source harness.
     pub harness: Option<threadhop.tools.HarnessArg> = .None
-    /// Only these event kinds.
+    /// Only these event kinds. Default: prompt, reply, thinking, tool_call; add tool_result to search tool output.
     pub kind: Option<Vec<threadhop.tools.KindArg>> = .None
     /// Tool name, case-insensitive (Bash, Edit).
     pub tool: Option<str> = .None
@@ -36,10 +36,12 @@ pub struct Args {
     pub since: Option<str> = .None
     /// Hits to return, 1-50 (default 10).
     pub limit: Option<f64> = .None
+    /// Also search subagent sessions (hidden by default). A session filter always includes them.
+    pub include_subagents: Option<bool> = .None
 }
 
 pub const DESCRIPTION: str = """
-    Search every coding-agent session on this machine (Claude Code, Codex, OpenCode, Antigravity) by words and filters, ranked by BM25. Without query, lists matching events newest first. One line per hit, starting with its address. Addresses are shared by find, outline and read.
+    Search every coding-agent session on this machine (Claude Code, Codex, OpenCode, Antigravity) by words and filters, ranked by BM25. Without query, lists matching events newest first. One line per hit, starting with its address. Searches prompts, replies, thinking and tool calls; add kind=[tool_result] to search tool output. Subagent sessions are left out unless include_subagents=true; their hits say "subagent of PARENT". Addresses are shared by find, outline and read.
     Example:
       find query="fts rebuild" project=threadhop  -> a1b2c3d4/t12.e7  tool_call Edit  2d  threadhop  db.py: "…"
       outline address=a1b2c3d4/t12  -> one line per event of turn 12
@@ -144,6 +146,26 @@ fn and_expr(terms: [str]) -> str {
     std.text.join(qs, " ")
 }
 
+/// The tool-name form of a search term when it differs from the term: `exec_command` and
+/// the camelCase phrase `todo write` become `execcommand` and `todowrite`, the one token the
+/// `tool` column holds. "" when the term is a plain word.
+fn tool_alt(t: str) -> str {
+    let alt = threadhop.tokens.tool_token(t)
+    if alt.is_empty() || alt == std.text.ascii_lower_str(t) { return "" }
+    alt
+}
+
+/// `terms` with each term that has a tool-name form replaced by it, or [] when none has one.
+fn alt_terms(terms: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let any = false
+    for t in terms {
+        let a = tool_alt(t)
+        if a.is_empty() { out.push(t.clone()) } else { out.push(a); any = true }
+    }
+    if any { out } else { [] }
+}
+
 /// Row IDs of the best `limit` events for the query, best first.
 pub fn rank(mut ix: threadhop.index.Index, words: [str], phrases: [str], f: threadhop.index.EventFilter, limit: u64) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
     let terms: Vec<str> = []
@@ -159,6 +181,9 @@ pub fn rank(mut ix: threadhop.index.Index, words: [str], phrases: [str], f: thre
     let and_failed = false
     let passes: Vec<Vec<str>> = [all_terms]
     if !phrases.is_empty() { passes.push(terms.clone()) }
+    // A term naming a tool (`exec_command`, `TodoWrite`) also matches the tool's one token.
+    let alts = alt_terms(terms.view_of())
+    if !alts.is_empty() { passes.push(alts) }
     for pass in passes {
         if out.len() >= limit { break }
         match move scores_or_none(mut ix, and_expr(pass.view_of()), f, and_cap)? {
@@ -180,6 +205,13 @@ pub fn rank(mut ix: threadhop.index.Index, words: [str], phrases: [str], f: thre
     let at: Map<i64, u64> = Map.new()
     for w in scored {
         let scs = scores_or_none(mut ix, threadhop.index.quote_term(w), f, TERM_CAP)? ?? []
+        let alt = tool_alt(w)
+        if !alt.is_empty() {
+            // The tool-name form counts as the same term, once per event.
+            let have: Set<i64> = Set.new()
+            for sc in scs { let _ = have.insert(sc.rowid) }
+            for sc in scores_or_none(mut ix, threadhop.index.quote_term(alt), f, TERM_CAP)? ?? [] { if have.insert(sc.rowid) { scs.push(sc) } }
+        }
         for sc in scs {
             match at.lookup(sc.rowid) {
                 .Some(i) => { accs[i].score += sc.score; accs[i].words += 1 }
@@ -239,11 +271,13 @@ fn snippet_source(e: threadhop.model.Event, words: [str]) -> str {
     e.text[head.len() + 1..e.text.len()].clone()
 }
 
-fn hit_line(h: threadhop.index.Hit, short: str, words: [str], now_ns: i64) -> str {
+/// `parent` is the short address of the hit's parent session, for a subagent ("" otherwise).
+fn hit_line(h: threadhop.index.Hit, short: str, parent: str, words: [str], now_ns: i64) -> str {
     let e = h.event
     let project = threadhop.adapters.basename(h.cwd)
     let files = if e.kind == .ToolCall && e.paths.len() > 0 { "${threadhop.adapters.basename(e.paths[0])}: " } else { "" }
-    let line = "${threadhop.model.event_address(short, e.turn, e.n)}  ${threadhop.tools.kind_label(e)}  ${threadhop.render.age(e.ts, now_ns)}  ${if project.is_empty() { "-" } else { project }}  ${files}\"${threadhop.render.snippet(snippet_source(e, words), words, SNIPPET)}\""
+    let sub = if parent.is_empty() { "" } else { "  subagent of ${parent}" }
+    let line = "${threadhop.model.event_address(short, e.turn, e.n)}  ${threadhop.tools.kind_label(e)}${sub}  ${threadhop.render.age(e.ts, now_ns)}  ${if project.is_empty() { "-" } else { project }}  ${files}\"${threadhop.render.snippet(snippet_source(e, words), words, SNIPPET)}\""
     threadhop.model.clip(line, LINE_MAX)
 }
 
@@ -255,6 +289,7 @@ pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) ->
     if a.harness is .Some(h) { f.harness = h.name() }
     if a.kind is .Some(ks) { for k in ks { let n = k.kind().name(); if !f.kinds.contains(n) { f.kinds.push(n) } } }
     if a.tool is .Some(t) { f.tool = t.trim() }
+    f.subagents = a.include_subagents ?? false
     if a.path is .Some(p) { f.path = p.clone() }
     if a.since is .Some(s) {
         f.since = threadhop.render.parse_since(s, ctx.now_ns) catch { threadhop.render.BadArg { message } => { return threadhop.render.error(message) } }
@@ -283,7 +318,8 @@ pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) ->
             first = threadhop.model.event_address(short, h.event.turn, h.event.n)
             first_turn = threadhop.model.turn_address(short, h.event.turn)
         }
-        if !page.push(hit_line(h, short, marks.view_of(), ctx.now_ns)) { break }
+        let parent = if h.parent.is_empty() { "" } else { short_of(mut ix, mut shorts, h.parent)? }
+        if !page.push(hit_line(h, short, parent, marks.view_of(), ctx.now_ns)) { break }
     }
     let n = page.lines.len()
     let last = "${n} ${if n == 1 { "hit" } else { "hits" }}. Read one with read ${first}, or see its turn with outline ${first_turn}."

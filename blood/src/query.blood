@@ -53,7 +53,7 @@ pub fn WriterLock.release(move l: WriterLock) needs { std.sys.Fs } {
 /// Session addresses show at least this many characters of the ID.
 pub const SHORT_MIN: u64 = 8
 
-const SESSION_COLUMNS: str = "id, harness, source_path, cwd, title, started_at, updated_at, turn_count"
+const SESSION_COLUMNS: str = "id, harness, source_path, cwd, title, started_at, updated_at, turn_count, parent_id, agent"
 
 fn session_row(rs: bsqlite.RowSet, r: u64) -> threadhop.model.Session {
     threadhop.model.Session {
@@ -65,6 +65,8 @@ fn session_row(rs: bsqlite.RowSet, r: u64) -> threadhop.model.Session {
         started_at: cell_str(rs, r, 5),
         updated_at: cell_str(rs, r, 6),
         turn_count: cell_i64(rs, r, 7).to_u64(),
+        parent_id: cell_str(rs, r, 8),
+        agent: cell_str(rs, r, 9),
     }
 }
 
@@ -132,7 +134,12 @@ pub fn Index.first_prompt(mut ix: Index, session: str) -> str needs { std.sys.Fs
 /// Sessions newest first, filtered by working-directory substring, harness name and
 /// `updated_at >= since`; empty filters match everything. Also returns how many match.
 pub fn Index.list_sessions(mut ix: Index, project: str, harness: str, since: str, limit: u64) -> (Vec<threadhop.model.Session>, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let w: str = ""
+    ix.list_sessions_with(project, harness, since, limit, false)?
+}
+
+/// `list_sessions`, with subagent (child) sessions too when `children` is set.
+pub fn Index.list_sessions_with(mut ix: Index, project: str, harness: str, since: str, limit: u64, children: bool) -> (Vec<threadhop.model.Session>, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let w: str = if children { "" } else { " AND parent_id = ''" }
     let ps: Vec<bsqlite.OwnedVal> = []
     if !project.is_empty() { w.push(" AND instr(cwd, ?) > 0"); ps.push(text(project)) }
     if !harness.is_empty() { w.push(" AND harness = ?"); ps.push(text(harness)) }
@@ -177,6 +184,67 @@ pub fn Index.event_count(mut ix: Index, session: str, turn: u64) -> u64 needs { 
 }
 
 // ---------------------------------------------------------------------------
+// Subagents
+// ---------------------------------------------------------------------------
+
+/// A subagent session as its parent's outline and the UI show it: the session, the turn and
+/// event of the tool call that spawned it (0 when unknown) and its agent label.
+pub struct Child {
+    pub session: threadhop.model.Session
+    pub turn: u64
+    pub event: u64
+    pub agent: str
+}
+
+/// How many subagent sessions `parent` has.
+pub fn Index.child_count(mut ix: Index, parent: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    cell_i64(ix.db.query_params("SELECT count(*) FROM sessions WHERE parent_id = ?", [text(parent)])?, 0, 0).to_u64()
+}
+
+/// How many subagent sessions are indexed.
+pub fn Index.child_total(mut ix: Index) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    cell_i64(ix.db.query("SELECT count(*) FROM sessions WHERE parent_id != ''")?, 0, 0).to_u64()
+}
+
+/// The event of session `parent` whose tool call spawned `child`, as (turn, event), or
+/// (0, 0) when no source linked them.
+pub fn Index.spawn_event(mut ix: Index, parent: str, child: str) -> (u64, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query_params(
+        "SELECT e.turn, e.n FROM links l JOIN events e ON e.session_id = l.parent_id AND e.call_id = l.call_id AND e.kind = 'tool_call' WHERE l.child_id = ? AND l.parent_id = ? ORDER BY e.turn, e.n LIMIT 1",
+        [text(child), text(parent)],
+    )?
+    if rs.len() == 0 { return (0, 0) }
+    (cell_i64(rs, 0, 0).to_u64(), cell_i64(rs, 0, 1).to_u64())
+}
+
+/// The subagent sessions of `parent`, oldest first. A child without a linked spawning call is
+/// placed in the last turn that started at or before it (turn 1 when none did).
+pub fn Index.children(mut ix: Index, parent: str) -> Vec<Child> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = ix.db.query_params("SELECT ${SESSION_COLUMNS} FROM sessions WHERE parent_id = ? ORDER BY started_at, id", [text(parent)])?
+    if rs.len() == 0 { return [] }
+    let turns = ix.db.query_params("SELECT n, started_at FROM turns WHERE session_id = ? ORDER BY n", [text(parent)])?
+    let out: Vec<Child> = []
+    for r in 0..rs.len() {
+        let s = session_row(rs, r)
+        let (turn, event) = ix.spawn_event(parent, s.id)?
+        let agent = s.agent.clone()
+        if agent.is_empty() {
+            let l = ix.db.query_params("SELECT agent FROM links WHERE child_id = ?", [text(s.id)])?
+            if l.len() > 0 { agent = cell_str(l, 0, 0) }
+        }
+        if turn == 0 && turns.len() > 0 {
+            turn = cell_i64(turns, 0, 0).to_u64()
+            for t in 0..turns.len() {
+                let at = cell_str(turns, t, 1)
+                if !at.is_empty() && !s.started_at.is_empty() && at <= s.started_at { turn = cell_i64(turns, t, 0).to_u64() }
+            }
+        }
+        out.push(Child { session: s, turn, event, agent })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // find
 // ---------------------------------------------------------------------------
 
@@ -194,10 +262,43 @@ pub struct EventFilter {
     pub path: str = ""
     /// ISO timestamp: only events at or after it.
     pub since: str = ""
+    /// Also search subagent (child) sessions. A `session` filter always searches them too.
+    pub subagents: bool = false
 }
 
 pub fn EventFilter.is_empty(f: EventFilter) -> bool {
     f.session.is_empty() && f.project.is_empty() && f.harness.is_empty() && f.kinds.is_empty() && f.tool.is_empty() && f.path.is_empty() && f.since.is_empty()
+}
+
+/// Whether child sessions' events are searched.
+fn EventFilter.with_children(f: EventFilter) -> bool { f.subagents || !f.session.is_empty() }
+
+/// The FTS tables (`threadhop.index.FTS_TABLES` parts) a search reads. Without a kind filter
+/// tool results are left out: main sessions' results live in their own table.
+fn EventFilter.parts(f: EventFilter) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let main = f.kinds.is_empty()
+    for k in f.kinds { if k != "tool_result" { main = true } }
+    if main { out.push(0) }
+    if f.kinds.contains("tool_result") { out.push(1) }
+    if f.with_children() { out.push(2) }
+    out
+}
+
+/// `event_sql` for the rows of one FTS table: the kind filter is dropped where the table
+/// holds only the kinds asked for, and added for child sessions without one.
+fn part_sql(f: EventFilter, part: u64, mut ps: Vec<bsqlite.OwnedVal>) -> str {
+    let g = f.clone()
+    if part == 1 { g.kinds = [] }
+    if part == 0 {
+        // Part 0 holds these four kinds only.
+        let all = true
+        for k in ["prompt", "reply", "thinking", "tool_call"] { if !f.kinds.contains(k) { all = false } }
+        if all { g.kinds = [] }
+    }
+    let w = event_sql(g, mut ps)
+    if part == 2 && f.kinds.is_empty() { w.push(" AND e.kind != 'tool_result'") }
+    w
 }
 
 /// Whether a filter reads the session row (`s`), not just the event (`e`).
@@ -228,9 +329,12 @@ fn event_sql(f: EventFilter, mut ps: Vec<bsqlite.OwnedVal>) -> str {
     w
 }
 
-/// `" AND ..."` clauses over `e` (events) and `s` (sessions), appended to `ps`.
+/// `" AND ..."` clauses over `e` (events) and `s` (sessions), appended to `ps`. Without a
+/// kind filter tool results are left out; child sessions only with `with_children`.
 fn filter_sql(f: EventFilter, mut ps: Vec<bsqlite.OwnedVal>) -> str {
     let w = event_sql(f, mut ps)
+    if f.kinds.is_empty() { w.push(" AND e.kind != 'tool_result'") }
+    if !f.with_children() { w.push(" AND e.part < 2") }
     if !f.project.is_empty() { w.push(" AND instr(s.cwd, ?) > 0"); ps.push(text(f.project)) }
     if !f.harness.is_empty() { w.push(" AND s.harness = ?"); ps.push(text(f.harness)) }
     if !f.path.is_empty() { w.push(" AND instr(e.paths, ?) > 0"); ps.push(text(f.path)) }
@@ -261,14 +365,18 @@ pub const COMMON_MIN: u64 = 5000
 
 /// Whether `term` (a word or phrase) is very common. Counting stops one row past the
 /// threshold, and verdicts are cached on the connection until the index grows by a quarter.
+/// Counted over the default search table (`events_fts`: main sessions without tool results),
+/// whose size is recounted when the index grows by a quarter.
 pub fn Index.is_common(mut ix: Index, term: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let total = cell_i64(ix.db.query("SELECT coalesce(max(rowid), 0) FROM events")?, 0, 0).to_u64()
+    let top = cell_i64(ix.db.query("SELECT coalesce(max(rowid), 0) FROM events")?, 0, 0).to_u64()
+    if top < ix.common_at || top > ix.common_at + ix.common_at / 4 || (ix.common_at == 0 && top > 0) {
+        ix.common = Map.new()
+        ix.common_at = top
+        ix.common_total = cell_i64(ix.db.query("SELECT count(*) FROM events WHERE part = 0")?, 0, 0).to_u64()
+    }
+    let total = ix.common_total
     let limit = std.num.max(total / COMMON_SHARE, COMMON_MIN)
     if total <= limit { return false }
-    if total < ix.common_at || total > ix.common_at + ix.common_at / 4 {
-        ix.common = Map.new()
-        ix.common_at = total
-    }
     let key = std.text.ascii_lower_str(term)
     if ix.common.lookup(key) is .Some(v) { return v }
     let rs = ix.db.query_params("SELECT count(*) FROM (SELECT rowid FROM events_fts WHERE events_fts MATCH ? LIMIT ?)", [text(quote_term(term)), int(limit + 1)])?
@@ -286,30 +394,41 @@ pub struct Scored {
 
 /// Events matching the FTS5 expression `expr` and `f`, best BM25 first, at most `cap`.
 /// Project, harness and path filters are checked on the `cap` best rows, so fewer may come back.
+/// Reads each FTS table the filter asks for (`EventFilter.parts`); their best rows are merged
+/// by score.
 pub fn Index.match_scores(mut ix: Index, expr: str, f: EventFilter, cap: u64) -> Vec<Scored> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let ps: Vec<bsqlite.OwnedVal> = [text(expr)]
-    let w = event_sql(f, mut ps)
-    ps.push(int(cap))
+    let parts = f.parts()
     let post = f.post()
-    // Every FTS row has its event, so the join only serves filters; bsqlite pays a row
-    // lookup per match for it, which dominates common terms.
-    let join = if !w.is_empty() || post { " JOIN events e ON e.rowid = events_fts.rowid" } else { "" }
-    let cols = if post { ", e.session_id, e.paths" } else { "" }
-    let rs = ix.db.query_params(
-        "SELECT events_fts.rowid, ${BM25}${cols} FROM events_fts${join} WHERE events_fts MATCH ?${w} ORDER BY ${BM25} LIMIT ?",
-        ps.view_of(),
-    )?
     let keep: Set<str> = if f.needs_session() { ix.filter_sessions(f)? } else { Set.new() }
     let out: Vec<Scored> = []
-    for r in 0..rs.len() {
-        if post {
-            if f.needs_session() && !keep.contains(cell_str(rs, r, 2)) { continue }
-            if !f.path.is_empty() && !cell_str(rs, r, 3).contains(f.path) { continue }
+    for part in parts {
+        let t = FTS_TABLES[part]
+        let ps: Vec<bsqlite.OwnedVal> = [text(expr)]
+        let w = part_sql(f, part, mut ps)
+        ps.push(int(cap))
+        // Every FTS row has its event, so the join only serves filters; bsqlite pays a row
+        // lookup per match for it, which dominates common terms.
+        let join = if !w.is_empty() || post { " JOIN events e ON e.rowid = ${t}.rowid" } else { "" }
+        let cols = if post { ", e.session_id, e.paths" } else { "" }
+        let bm25 = bm25_of(t)
+        let rs = ix.db.query_params(
+            "SELECT ${t}.rowid, ${bm25}${cols} FROM ${t}${join} WHERE ${t} MATCH ?${w} ORDER BY ${bm25} LIMIT ?",
+            ps.view_of(),
+        )?
+        for r in 0..rs.len() {
+            if post {
+                if f.needs_session() && !keep.contains(cell_str(rs, r, 2)) { continue }
+                if !f.path.is_empty() && !cell_str(rs, r, 3).contains(f.path) { continue }
+            }
+            let bm: f64 = if rs.cell(r, 1) is .Some(v) {
+                match v { .Real(x) => x, .Int(i) => i.to_f64(), _ => 0.0 }
+            } else { 0.0 }
+            out.push(Scored { rowid: cell_i64(rs, r, 0), score: 0.0 - bm })
         }
-        let bm: f64 = if rs.cell(r, 1) is .Some(v) {
-            match v { .Real(x) => x, .Int(i) => i.to_f64(), _ => 0.0 }
-        } else { 0.0 }
-        out.push(Scored { rowid: cell_i64(rs, r, 0), score: 0.0 - bm })
+    }
+    if parts.len() > 1 {
+        out.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.rowid > b.rowid { .Less } else if a.rowid < b.rowid { .Greater } else { .Equal } }
+        if out.len() > cap { out.truncate(cap) }
     }
     out
 }
@@ -317,39 +436,48 @@ pub fn Index.match_scores(mut ix: Index, expr: str, f: EventFilter, cap: u64) ->
 /// Events matching `expr` and `f`, newest first: the fallback when a query holds only terms
 /// so common that ranking them by BM25 exceeds the engine's limits.
 pub fn Index.match_newest(mut ix: Index, expr: str, f: EventFilter, limit: u64) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let ps: Vec<bsqlite.OwnedVal> = [text(expr)]
-    let w = event_sql(f, mut ps)
     let post = f.post()
-    ps.push(int(if post { std.num.max(limit, 2000) } else { limit }))
-    let join = if !w.is_empty() || post { " JOIN events e ON e.rowid = events_fts.rowid" } else { "" }
-    let rs = ix.db.query_params(
-        "SELECT events_fts.rowid, ${if post { "e.session_id, e.paths" } else { "'', ''" }} FROM events_fts${join} WHERE events_fts MATCH ?${w} ORDER BY events_fts.rowid DESC LIMIT ?",
-        ps.view_of(),
-    )?
     let keep: Set<str> = if f.needs_session() { ix.filter_sessions(f)? } else { Set.new() }
-    let out: Vec<i64> = []
-    for r in 0..rs.len() {
-        if out.len() == limit { break }
-        if f.needs_session() && !keep.contains(cell_str(rs, r, 1)) { continue }
-        if !f.path.is_empty() && !cell_str(rs, r, 2).contains(f.path) { continue }
-        out.push(cell_i64(rs, r, 0))
+    let all: Vec<i64> = []
+    for part in f.parts() {
+        let t = FTS_TABLES[part]
+        let ps: Vec<bsqlite.OwnedVal> = [text(expr)]
+        let w = part_sql(f, part, mut ps)
+        ps.push(int(if post { std.num.max(limit, 2000) } else { limit }))
+        let join = if !w.is_empty() || post { " JOIN events e ON e.rowid = ${t}.rowid" } else { "" }
+        let rs = ix.db.query_params(
+            "SELECT ${t}.rowid, ${if post { "e.session_id, e.paths" } else { "'', ''" }} FROM ${t}${join} WHERE ${t} MATCH ?${w} ORDER BY ${t}.rowid DESC LIMIT ?",
+            ps.view_of(),
+        )?
+        let n: u64 = 0
+        for r in 0..rs.len() {
+            if n == limit { break }
+            if f.needs_session() && !keep.contains(cell_str(rs, r, 1)) { continue }
+            if !f.path.is_empty() && !cell_str(rs, r, 2).contains(f.path) { continue }
+            all.push(cell_i64(rs, r, 0))
+            n += 1
+        }
     }
-    out
+    all.sort()
+    all.reverse()
+    if all.len() > limit { all.truncate(limit) }
+    all
 }
 
-/// An event with its session's working directory and harness.
+/// An event with its session's working directory, harness and parent (for a subagent).
 pub struct Hit {
     pub event: threadhop.model.Event
     pub cwd: str
     pub harness: str
+    pub parent: str = ""
 }
 
 // The session columns come from per-row subqueries: bsqlite plans `rowid IN (...)` joined
 // to `sessions` as a scan of every event, a per-row lookup is a seek.
-const HIT_COLUMNS: str = "e.session_id, e.turn, e.n, e.kind, e.ts, e.tool, e.paths, e.is_error, e.call_id, e.text, e.rowid, (SELECT cwd FROM sessions WHERE id = e.session_id), (SELECT harness FROM sessions WHERE id = e.session_id)"
+const HIT_COLUMNS: str = "e.session_id, e.turn, e.n, e.kind, e.ts, e.tool, e.paths, e.is_error, e.call_id, e.text, e.rowid, (SELECT cwd FROM sessions WHERE id = e.session_id), (SELECT harness FROM sessions WHERE id = e.session_id), (SELECT parent_id FROM sessions WHERE id = e.session_id)"
 
 fn hit_row(rs: bsqlite.RowSet, r: u64) -> Hit {
-    Hit { event: event_row(rs, r), cwd: cell_str(rs, r, 11), harness: cell_str(rs, r, 12) }
+    Hit { event: event_row(rs, r), cwd: cell_str(rs, r, 11), harness: cell_str(rs, r, 12), parent: cell_str(rs, r, 13) }
 }
 
 /// The events with these row IDs, in the order given.

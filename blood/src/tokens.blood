@@ -105,3 +105,16 @@ pub fn index_text(text: str) -> str {
     out.push(extra)
     out
 }
+
+/// What to write into the FTS `tool` column for a tool name: one token, lowercase, with
+/// punctuation dropped (`exec_command` → `execcommand`, `container.exec` → `containerexec`).
+/// The name's parts stay out of the index, so a query word such as `command` does not match
+/// every call of a tool whose name happens to contain it.
+pub fn tool_token(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alnum(b) { out.push_byte(lower(b)) } else if b >= 0x80u8 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}

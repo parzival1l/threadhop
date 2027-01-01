@@ -11,7 +11,9 @@ namespace threadhop.adapters.opencode
 //   - v2 (the `v2` branch and unreleased `dev`): `session_v2`, `session_message` and, on
 //     current `dev`, `session_part`.
 //   Anything else fails as an unknown schema (`threadhop.adapters.SCHEMA_UNKNOWN`).
-// - Sessions without `parent_id` only (subagent sessions are skipped).
+// - A session with `parent_id` is a subagent: a child session of its parent. A `task` tool
+//   part names the child in `state.metadata.sessionId`, which links the call to it; its
+//   `subagent_type` is the agent label.
 // - v1: messages `ORDER BY time_created, id`, their parts `ORDER BY id` (both IDs ascend).
 //   `data.role` `user` → a prompt from its `text` parts (`synthetic` and `ignored` parts left
 //   out; only files → "[attachment]"). `assistant` parts: `text` → reply, `reasoning` →
@@ -153,7 +155,7 @@ fn read_snapshot(mut db: bsqlite.Database, src: threadhop.adapters.Source) -> th
     let sessions = db.query(if layout.v1 { "SELECT id, parent_id, directory, title, time_created, time_updated FROM session ORDER BY id" } else { "SELECT id, parent_id, directory, title, time_created, time_updated FROM session_v2 ORDER BY id" })?
     for r in 0..sessions.len() {
         let id = cell_str(sessions, r, 0)
-        if id.is_empty() || !cell_is_null(sessions, r, 1) { continue }
+        if id.is_empty() { continue }
         let updated = cell_i64(sessions, r, 5)
         let ms_part = match msg_sig.get_view(id) { .Some(s) => s.to_owned(), .None => "0:0:0" }
         let ps_part = match part_sig.get_view(id) { .Some(s) => s.to_owned(), .None => "0:0" }
@@ -174,6 +176,7 @@ fn read_snapshot(mut db: bsqlite.Database, src: threadhop.adapters.Source) -> th
             title: cell_str(sessions, r, 3),
             started_at: iso_ms(cell_i64(sessions, r, 4)),
             updated_at: iso_ms(updated),
+            parent: if cell_is_null(sessions, r, 1) { "" } else { cell_str(sessions, r, 1) },
         }
         let read = if layout.v1 { session_events_v1(mut db, id)? } else { session_events(mut db, id, layout.split)? }
         let hash = events_hash(read.events.view_of())
@@ -181,6 +184,7 @@ fn read_snapshot(mut db: bsqlite.Database, src: threadhop.adapters.Source) -> th
         if read.skipped > prev_skipped { batch.skipped += read.skipped - prev_skipped }
         next.put(id.clone(), Seen { sig, hash, open: read.open, skipped: read.skipped })
         batch.sessions.push(meta)
+        batch.links.append_move(move read.links)
         match prev {
             .Some(p) => {
                 if p.hash == hash { continue }
@@ -190,7 +194,7 @@ fn read_snapshot(mut db: bsqlite.Database, src: threadhop.adapters.Source) -> th
         }
         batch.events.append_move(move read.events)
     }
-    // Sessions that are gone (deleted, or now a child session).
+    // Sessions that are gone.
     let gone: Vec<str> = []
     for id in old.keys_view() { if !next.contains(id) { gone.push(id.clone()) } }
     gone.sort()
@@ -203,6 +207,7 @@ struct SessionRead {
     events: Vec<threadhop.adapters.NewEvent>
     open: bool
     skipped: u64
+    links: Vec<threadhop.adapters.Link> = []
 }
 
 /// Every event of one session, in `seq` then `ordinal` order.
@@ -245,12 +250,12 @@ fn session_events(mut db: bsqlite.Database, sid: str, split: bool) -> SessionRea
                 for p in range.0..range.1 {
                     let row_ts = iso_ms(cell_i64(parts, p, 1))
                     let row_done = iso_ms(cell_i64(parts, p, 2))
-                    let ok = try part_row_events(cell_bytes(parts, p, 3), sid, row_ts, row_done, mut evs)
+                    let ok = try part_row_events(cell_bytes(parts, p, 3), sid, row_ts, row_done, mut evs, mut out.links)
                     if ok is .Err(_) { out.skipped += 1 }
                 }
             }
             .None => {
-                if (try inline_parts(cell_bytes(msgs, r, 3), sid, ts, mut evs)) is .Err(_) { out.skipped += 1 }
+                if (try inline_parts(cell_bytes(msgs, r, 3), sid, ts, mut evs, mut out.links)) is .Err(_) { out.skipped += 1 }
             }
         }
         // Events before the session's first prompt are left out (the index would drop them).
@@ -312,7 +317,7 @@ fn session_events_v1(mut db: bsqlite.Database, sid: str) -> SessionRead needs { 
         for p in range.0..range.1 {
             let row_ts = iso_ms(cell_i64(parts, p, 1))
             let row_done = iso_ms(cell_i64(parts, p, 2))
-            if (try part_row_events(cell_bytes(parts, p, 3), sid, row_ts, row_done, mut evs)) is .Err(_) { out.skipped += 1 }
+            if (try part_row_events(cell_bytes(parts, p, 3), sid, row_ts, row_done, mut evs, mut out.links)) is .Err(_) { out.skipped += 1 }
         }
         // Events before the session's first prompt are left out (the index would drop them).
         if prompted { out.events.append_move(move evs) }
@@ -402,22 +407,22 @@ fn object_root(b: Option<[u8]>) -> std.json.Cursor fails { std.json.Bad } {
 }
 
 /// The inline `data.content` parts of an assistant message.
-fn inline_parts(b: Option<[u8]>, sid: str, ts: str, mut out: Vec<threadhop.adapters.NewEvent>) fails { std.json.Bad } {
+fn inline_parts(b: Option<[u8]>, sid: str, ts: str, mut out: Vec<threadhop.adapters.NewEvent>, mut links: Vec<threadhop.adapters.Link>) fails { std.json.Bad } {
     let c = object_root(b)?
     let .Some(content) = c.opt_field("content")? else { return }
     if content.kind()? != .Array { return }
     let it = content
-    while it.next_elem()? is .Some(p) { part_events(p, sid, ts, "", mut out)? }
+    while it.next_elem()? is .Some(p) { part_events(p, sid, ts, "", mut out, mut links)? }
 }
 
 /// The events of one `session_part` row.
-fn part_row_events(b: Option<[u8]>, sid: str, ts: str, done: str, mut out: Vec<threadhop.adapters.NewEvent>) fails { std.json.Bad } {
-    part_events(object_root(b)?, sid, ts, done, mut out)?
+fn part_row_events(b: Option<[u8]>, sid: str, ts: str, done: str, mut out: Vec<threadhop.adapters.NewEvent>, mut links: Vec<threadhop.adapters.Link>) fails { std.json.Bad } {
+    part_events(object_root(b)?, sid, ts, done, mut out, mut links)?
 }
 
 /// The events of one assistant part, v1 or v2 shape. `ts` is the part's creation time from its
 /// row (or the message's), `done` its row update time.
-fn part_events(p: std.json.Cursor, sid: str, ts: str, done: str, mut out: Vec<threadhop.adapters.NewEvent>) fails { std.json.Bad } {
+fn part_events(p: std.json.Cursor, sid: str, ts: str, done: str, mut out: Vec<threadhop.adapters.NewEvent>, mut links: Vec<threadhop.adapters.Link>) fails { std.json.Bad } {
     if p.kind()? != .Object { return }
     let ty = str_field(p, "type")?
     let created = time_field(p, "created")?
@@ -444,11 +449,21 @@ fn part_events(p: std.json.Cursor, sid: str, ts: str, done: str, mut out: Vec<th
     let input_raw: str = "{}"
     let abbr = tool.clone()
     let paths: Vec<str> = []
+    let agent: str = ""
     if state.opt_field("input")? is .Some(input) {
         if input.kind()? == .Object {
             input_raw = std.text.from_utf8_slice(input.raw()?) ?? "{}"
             abbr = abbreviate(tool, input)?
             paths = tool_paths(tool, input)?
+            agent = str_field(input, "subagent_type")?
+        }
+    }
+    if (tool == "task" || tool == "subagent") && !call_id.is_empty() {
+        if state.opt_field("metadata")? is .Some(m) {
+            if m.kind()? == .Object {
+                let child = str_field(m, "sessionId")?
+                if !child.is_empty() { links.push(threadhop.adapters.Link { child, parent: sid.clone(), call_id: call_id.clone(), agent }) }
+            }
         }
     }
     out.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .ToolCall, ts: at.clone(), tool: tool.clone(), paths, call_id: call_id.clone(), text: "${abbr}\n${input_raw}" })

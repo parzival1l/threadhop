@@ -156,12 +156,14 @@ test "find: filters exclude what they should" {
         corpus(home)?
         let ix = open_index(home)?
         defer threadhop.index.Index.close(move ix)
+        // Tool output is left out unless a kind filter asks for it.
         let all = addrs(call(mut ix, "find", "{\"query\":\"gamma\"}", home)?.text)
-        assert all.len() == 4
+        assert all.len() == 3
+        assert !all.contains("aaaa0001/t1.e4")
         assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"kind\":[\"tool_call\"]}", home)?.text) == ["aaaa0001/t1.e3"]
         assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"kind\":[\"reply\",\"prompt\"]}", home)?.text).len() == 2
         assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"project\":\"api\"}", home)?.text) == ["bbbb0002/t1.e6"]
-        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"session\":\"aaaa0001/t1\"}", home)?.text).len() == 3
+        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"session\":\"aaaa0001/t1\"}", home)?.text).len() == 2
         assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"since\":\"7d\"}", home)?.text) == ["bbbb0002/t1.e6"]
         assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"since\":\"2026-05-02\"}", home)?.text) == ["bbbb0002/t1.e6"]
         let none = call(mut ix, "find", "{\"query\":\"gamma\",\"harness\":\"codex\"}", home)?
@@ -169,7 +171,8 @@ test "find: filters exclude what they should" {
         assert none.text.starts_with("No hits.")
         assert !none.text.contains(threadhop.render.REFERENCE)
         // Tool names match case-insensitively; results carry their call's tool.
-        assert addrs(call(mut ix, "find", "{\"tool\":\"bash\"}", home)?.text) == ["bbbb0002/t1.e5", "bbbb0002/t1.e4", "aaaa0001/t1.e4", "aaaa0001/t1.e3"]
+        assert addrs(call(mut ix, "find", "{\"tool\":\"bash\"}", home)?.text) == ["bbbb0002/t1.e4", "aaaa0001/t1.e3"]
+        assert addrs(call(mut ix, "find", "{\"tool\":\"bash\",\"kind\":[\"tool_call\",\"tool_result\"]}", home)?.text) == ["bbbb0002/t1.e5", "bbbb0002/t1.e4", "aaaa0001/t1.e4", "aaaa0001/t1.e3"]
         assert addrs(call(mut ix, "find", "{\"path\":\"server.ts\"}", home)?.text) == ["bbbb0002/t1.e2"]
         assert addrs(call(mut ix, "find", "{\"query\":\"edit\",\"path\":\"nothing.py\"}", home)?.text).is_empty()
     }
@@ -189,7 +192,7 @@ test "find: without a query, newest first; limits clamp; empty calls are errors"
         assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"limit\":-4}", home)?.text).len() == 1
         let many = call(mut ix, "find", "{\"query\":\"gamma\",\"limit\":100000}", home)?
         assert !many.is_error
-        assert addrs(many.text).len() == 4
+        assert addrs(many.text).len() == 3
         let two = call(mut ix, "find", "{\"query\":\"gamma\",\"limit\":2}", home)?.text
         assert addrs(two).len() == 2
         assert last_line(two).contains("More may match: raise limit (max 50)")

@@ -19,8 +19,11 @@ namespace threadhop.adapters.codex
 // - Session ID: `session_meta.payload.id`, or the ID in the file name when the first line is
 //   not a session_meta. A replacement rollout (`…-<thread>_<rollout>.jsonl`) shares its
 //   thread's `id`, so it is indexed as its own session `<thread>_<rollout>` (v1: no merging).
-// - Sub-agent and internal rollouts (`parent_thread_id`, `agent_*`, `source.subagent`,
-//   `source.internal`) produce no events.
+// - A sub-agent rollout (`parent_thread_id`, `source.subagent.thread_spawn`) is a child
+//   session of its parent thread, labelled with its `agent_role` or `agent_nickname`. A
+//   `spawn_agent` output `{"agent_id": …}` links the call to the child. Internal rollouts
+//   (`source.internal`, guardian reviews, memory consolidation) and sub-agents whose parent is
+//   not recorded produce no events.
 // - `.jsonl.zst` (cold rollouts Codex compresses once) are decompressed whole and re-read
 //   from the start on every change, resetting the session. A `.zst` next to its `.jsonl`
 //   (mid-compression) is left out of discovery.
@@ -98,19 +101,22 @@ fn walk_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
 struct State {
     /// Session ID, decided by the first line read ("" before any).
     sid: str
-    /// The rollout belongs to a sub-agent or internal thread: nothing is shown.
+    /// The rollout belongs to an internal thread (or a sub-agent without a parent): nothing is shown.
     sub: bool
+    /// A sub-agent's parent thread and agent label.
+    parent: str = ""
+    agent: str = ""
 }
 
 fn State.decode(s: str) -> State {
     let parts = s.split("\t")
-    if parts.len() == 3 && parts[0] == "x1" {
-        return State { sid: parts[1].clone(), sub: parts[2] == "sub" }
+    if parts.len() == 5 && parts[0] == "x2" {
+        return State { sid: parts[1].clone(), sub: parts[2] == "sub", parent: parts[3].clone(), agent: parts[4].clone() }
     }
     State { sid: "", sub: false }
 }
 
-fn State.encode(st: State) -> str { "x1\t${st.sid}\t${if st.sub { "sub" } else { "" }}" }
+fn State.encode(st: State) -> str { "x2\t${st.sid}\t${if st.sub { "sub" } else { "" }}\t${st.parent}\t${st.agent.replace("\t", " ")}" }
 
 /// The ID part of a rollout file name: `<thread>` or `<thread>_<rollout>`.
 pub fn file_ids(path: str) -> str {
@@ -128,6 +134,7 @@ pub fn read(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { 
     threadhop.adapters.Batch {
         sessions: acc.sessions(st),
         events: acc.events,
+        links: acc.links,
         cursor: lines.end,
         state: st.encode(),
         skipped: acc.skipped,
@@ -164,6 +171,7 @@ fn read_zst(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { 
     threadhop.adapters.Batch {
         sessions: acc.sessions(st),
         events: acc.events,
+        links: acc.links,
         resets,
         cursor: src.size,
         state: st.encode(),
@@ -175,12 +183,15 @@ struct Acc {
     meta: threadhop.adapters.SessionMeta
     events: Vec<threadhop.adapters.NewEvent>
     skipped: u64
+    links: Vec<threadhop.adapters.Link> = []
 }
 
 fn Acc.sessions(acc: Acc, st: State) -> Vec<threadhop.adapters.SessionMeta> {
     if st.sub || st.sid.is_empty() { return [] }
     let m = acc.meta.clone()
     m.id = st.sid.clone()
+    m.parent = st.parent.clone()
+    m.agent = st.agent.clone()
     [m]
 }
 
@@ -193,7 +204,7 @@ fn parse(b: [u8], path: str, mut st: State) -> Acc {
         let line = b[a..i]
         a = i + 1
         if is_blank(line) { continue }
-        match try handle_line(line, path, mut st, mut acc.meta) {
+        match try handle_line(line, path, mut st, mut acc.meta, mut acc.links) {
             .Ok(.Some(evs)) => acc.events.append_move(move evs),
             .Ok(.None) => acc.skipped += 1,
             .Err(_) => acc.skipped += 1,
@@ -239,7 +250,7 @@ fn check_object(b: [u8]) -> bool fails { std.json.Bad } {
 
 /// The events of one line, `.None` for a malformed or unknown record (counted as skipped),
 /// or an empty list for a record that is valid but shows nothing.
-fn handle_line(line: [u8], path: str, mut st: State, mut meta: threadhop.adapters.SessionMeta) -> Option<Vec<threadhop.adapters.NewEvent>> fails { std.json.Bad } {
+fn handle_line(line: [u8], path: str, mut st: State, mut meta: threadhop.adapters.SessionMeta, mut links: Vec<threadhop.adapters.Link>) -> Option<Vec<threadhop.adapters.NewEvent>> fails { std.json.Bad } {
     let none: Vec<threadhop.adapters.NewEvent> = []
     // Validate the whole record before reading it, so a bad line emits nothing.
     if !is_object(line) { return .None }
@@ -257,7 +268,10 @@ fn handle_line(line: [u8], path: str, mut st: State, mut meta: threadhop.adapter
             let ids = file_ids(path)
             let id = str_field(p, "id")?
             st.sid = if ids.contains("_") || id.is_empty() { ids } else { id }
-            st.sub = is_subagent(p)?
+            let (parent, agent) = subagent_of(p)?
+            st.parent = if parent == st.sid { "" } else { parent }
+            st.agent = agent
+            st.sub = is_internal(p)? || (st.parent.is_empty() && is_subagent(p)?)
             let started = str_field(p, "timestamp")?
             if !started.is_empty() { meta.started_at = started }
         }
@@ -281,7 +295,24 @@ fn handle_line(line: [u8], path: str, mut st: State, mut meta: threadhop.adapter
     let item = match payload_opt { .Some(p) => p, .None => c }
     if item.kind()? != .Object { return .None }
     touch_time(mut meta, ts)
-    item_events(item, st.sid, ts)?
+    let evs = item_events(item, st.sid, ts)?
+    if evs is .Some(list) {
+        for e in list {
+            if e.kind == .ToolResult && e.text.starts_with("{") { spawn_link(e, mut links) }
+        }
+    }
+    evs
+}
+
+/// The link from a `spawn_agent` call to the thread its output names (`{"agent_id": …}`).
+fn spawn_link(e: threadhop.adapters.NewEvent, mut links: Vec<threadhop.adapters.Link>) {
+    let b = std.bytes.of_str(e.text)
+    if !is_object(b.view_of()) { return }
+    let c = std.json.Cursor.new(b.view_of())
+    let got = try { (str_field(c, "agent_id")?, str_field(c, "nickname")?) }
+    let .Ok(v) = got else { return }
+    if v.0.is_empty() || e.call_id.is_empty() { return }
+    links.push(threadhop.adapters.Link { child: v.0.clone(), parent: e.session.clone(), call_id: e.call_id.clone(), agent: v.1.clone() })
 }
 
 fn touch_time(mut meta: threadhop.adapters.SessionMeta, ts: str) {
@@ -290,18 +321,58 @@ fn touch_time(mut meta: threadhop.adapters.SessionMeta, ts: str) {
     meta.updated_at = ts.clone()
 }
 
-/// Whether a session_meta payload belongs to a sub-agent or internal thread.
+/// Whether a session_meta payload belongs to a sub-agent.
 fn is_subagent(p: std.json.Cursor) -> bool fails { std.json.Bad } {
     for k in ["parent_thread_id", "agent_role", "agent_type", "agent_nickname", "agent_path"] {
         if has_field(p, k)? { return true }
     }
     if p.opt_field("source")? is .Some(s) {
-        if s.kind()? == .Object {
-            if has_field(s, "subagent")? || has_field(s, "internal")? { return true }
+        if s.kind()? == .Object && has_field(s, "subagent")? { return true }
+    }
+    str_field(p, "thread_source")? == "subagent"
+}
+
+/// Whether a session_meta payload belongs to an internal thread, which is never shown.
+fn is_internal(p: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if p.opt_field("source")? is .Some(s) {
+        if s.kind()? == .Object && has_field(s, "internal")? { return true }
+        if s.kind()? == .Object && s.opt_field("subagent")? is .Some(sa) {
+            // `source.subagent` variants other than a spawned thread are internal runs.
+            if sa.kind()? == .Str { return true }
+            if sa.kind()? == .Object && !has_field(sa, "thread_spawn")? { return true }
         }
     }
     let ts = str_field(p, "thread_source")?
-    ts == "subagent" || ts == "guardian_review" || ts == "memory_consolidation"
+    ts == "guardian_review" || ts == "memory_consolidation"
+}
+
+/// A sub-agent's parent thread ID and agent label (role, else nickname, else type), or "".
+fn subagent_of(p: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    let parent = str_field(p, "parent_thread_id")?
+    let agent = label_of(p)?
+    if p.opt_field("source")? is .Some(s) {
+        if s.kind()? == .Object && s.opt_field("subagent")? is .Some(sa) {
+            if sa.kind()? == .Object && sa.opt_field("thread_spawn")? is .Some(ts) {
+                if ts.kind()? == .Object {
+                    if parent.is_empty() { parent = str_field(ts, "parent_thread_id")? }
+                    if agent.is_empty() { agent = label_of(ts)? }
+                }
+            }
+        }
+    }
+    if parent.is_empty() && is_subagent(p)? {
+        // The root thread of a spawned thread is its parent when no direct parent is recorded.
+        parent = str_field(p, "session_id")?
+    }
+    (parent, agent)
+}
+
+fn label_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    for k in ["agent_role", "agent_nickname", "agent_type"] {
+        let v = str_field(c, k)?
+        if !v.is_empty() { return v }
+    }
+    ""
 }
 
 fn item_events(item: std.json.Cursor, sid: str, ts: str) -> Option<Vec<threadhop.adapters.NewEvent>> fails { std.json.Bad } {

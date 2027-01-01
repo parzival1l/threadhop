@@ -222,11 +222,13 @@ test "partial last line waits; state keeps the session ID across reads" {
     }
 }
 
-test "sub-agent rollouts emit nothing, also on later reads" {
+test "a sub-agent rollout is a child session of its parent thread, also on later reads" {
     provide { std.sys.Host } {
         let b = read_all(SUBAGENT, "")?
-        assert b.events.len() == 0
-        assert b.sessions.len() == 0
+        assert kinds(b) == "prompt reply"
+        assert b.sessions.len() == 1
+        assert b.sessions[0].id == "0199a1b2-0000-7000-8000-000000000002"
+        assert b.sessions[0].parent == "0199a1b2-0000-7000-8000-000000000001"
         assert b.skipped == 0
         let dir = std.r#test.TempDir.with_prefix("th-codex")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -237,7 +239,31 @@ test "sub-agent rollouts emit nothing, also on later reads" {
 "#)?
         let size = std.sys.Fs.stat(path)?.len
         let second = read(threadhop.adapters.Source { path: path.clone(), size, cursor: first.cursor, state: first.state.clone() })?
-        assert second.events.len() == 0
+        assert kinds(second) == "prompt"
+        assert second.sessions[0].parent == "0199a1b2-0000-7000-8000-000000000001"
+    }
+}
+
+test "a spawn_agent output links the call to the thread it names; internal threads emit nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rollout-2026-12-02T09-00-00-0199a1b2-0000-7000-8000-00000000000d.jsonl")?
+        let ls: Vec<str> = [
+            r#"{"timestamp":"t1","type":"session_meta","payload":{"id":"P","cwd":"/w"}}"#,
+            r#"{"timestamp":"t2","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"spawn one"}]}}"#,
+            r#"{"timestamp":"t3","type":"response_item","payload":{"type":"function_call","name":"spawn_agent","arguments":"{\"message\":\"count\"}","call_id":"call_7"}}"#,
+            r#"{"timestamp":"t4","type":"response_item","payload":{"type":"function_call_output","call_id":"call_7","output":"{\"agent_id\":\"C\",\"nickname\":\"Sagan\"}"}}"#,
+        ]
+        std.sys.write_text(path, "${std.text.join(ls, "\n")}\n")?
+        let b = read_all(path, "")?
+        assert kinds(b) == "prompt tool_call tool_result"
+        assert b.links.len() == 1
+        assert b.links[0].child == "C" && b.links[0].parent == "P" && b.links[0].call_id == "call_7" && b.links[0].agent == "Sagan"
+        let ip = dir.join("rollout-2026-12-02T09-00-00-0199a1b2-0000-7000-8000-00000000000e.jsonl")?
+        std.sys.write_text(ip, "${r#"{"timestamp":"t1","type":"session_meta","payload":{"id":"I","cwd":"/w","thread_source":"guardian_review"}}"#}\n${ls[1]}\n")?
+        let ib = read_all(ip, "")?
+        assert ib.events.is_empty() && ib.sessions.is_empty()
     }
 }
 

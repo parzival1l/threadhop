@@ -20,7 +20,12 @@ namespace threadhop.adapters
 //   `read_lines`, so a partial last line waits), or any increasing number for a DB.
 // - `state` is an opaque string the index stores and hands back on the next read.
 // - Emit events in order. A `Prompt` opens a new turn; events before a session's first
-//   prompt are dropped and counted as skipped. Skip subagent/sidechain content.
+//   prompt are dropped and counted as skipped.
+// - Subagents are sessions of their own: their `SessionMeta` names the session that spawned
+//   them in `parent` (and the agent's type or name in `agent`) and lists it before their
+//   events, so the index files them as child sessions. A subagent's delegated task is its
+//   first prompt. Whichever source sees the spawning tool call's result lists a `Link` from
+//   that call to the child, so outlines can show the child under it.
 // - `append: true` continues the session's previous event (same kind) with "\n\n" + text,
 //   for streaming chunks that arrive as separate records (they may straddle two reads).
 // - List a `SessionMeta` for every session the batch touches; empty fields keep old values.
@@ -63,6 +68,18 @@ pub struct SessionMeta {
     pub title: str = ""
     pub started_at: str = ""
     pub updated_at: str = ""
+    /// The ID of the session that spawned this one, for a subagent ("" for a main session).
+    pub parent: str = ""
+    /// A subagent's type, role or name when the format stores one.
+    pub agent: str = ""
+}
+
+/// A subagent spawned by a tool call: `call_id` is the call's ID in session `parent`.
+pub struct Link {
+    pub child: str
+    pub parent: str
+    pub call_id: str
+    pub agent: str = ""
 }
 
 pub struct NewEvent {
@@ -81,6 +98,7 @@ pub struct Batch {
     pub sessions: Vec<SessionMeta> = []
     pub events: Vec<NewEvent> = []
     pub resets: Vec<str> = []
+    pub links: Vec<Link> = []
     pub cursor: u64
     pub state: str = ""
     pub skipped: u64 = 0

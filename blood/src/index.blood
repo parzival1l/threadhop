@@ -13,9 +13,25 @@ namespace threadhop.index
 // with its new cursor, and sources commit in groups (see `Group`), so a crash never leaves
 // events without their position.
 
+// Each event's FTS row lives in one of three tables, by its `part`, so `find`'s default search
+// (main sessions, no tool output) reads one table with no join and no filter:
+//   0 `events_fts`          prompts, replies, thinking and tool calls of main sessions
+//   1 `events_fts_results`  tool results of main sessions
+//   2 `events_fts_sub`      every event of subagent (child) sessions
+// A session is a child when its `parent_id` is set; `links` maps a child to the tool call
+// that spawned it (written by whichever source saw the call's result).
+
+/// The FTS table of each `part`.
+pub const FTS_TABLES: [str; 3] = ["events_fts", "events_fts_results", "events_fts_sub"]
+
+/// The `part` of an event: see above.
+pub fn part_of(kind: threadhop.model.Kind, child: bool) -> u64 {
+    if child { 2 } else if kind == .ToolResult { 1 } else { 0 }
+}
+
 /// Bump when the schema, `threadhop.tokens` or the stored outline lines change: an old cache is
 /// deleted and rebuilt.
-pub const SCHEMA_VERSION: i64 = 5
+pub const SCHEMA_VERSION: i64 = 6
 
 const SCHEMA: str = r#"
 CREATE TABLE IF NOT EXISTS sources(
@@ -36,9 +52,21 @@ CREATE TABLE IF NOT EXISTS sessions(
     title TEXT NOT NULL DEFAULT '',
     started_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT '',
-    turn_count INTEGER NOT NULL DEFAULT 0
+    turn_count INTEGER NOT NULL DEFAULT 0,
+    parent_id TEXT NOT NULL DEFAULT '',
+    agent TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS sessions_source ON sessions(source_path);
+CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent_id);
+CREATE TABLE IF NOT EXISTS links(
+    child_id TEXT PRIMARY KEY,
+    parent_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    agent TEXT NOT NULL DEFAULT '',
+    source_path TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS links_parent ON links(parent_id);
+CREATE INDEX IF NOT EXISTS links_source ON links(source_path);
 CREATE TABLE IF NOT EXISTS turns(
     session_id TEXT NOT NULL,
     n INTEGER NOT NULL,
@@ -57,12 +85,15 @@ CREATE TABLE IF NOT EXISTS events(
     paths TEXT NOT NULL DEFAULT '',
     is_error INTEGER NOT NULL DEFAULT 0 CHECK(is_error IN (0, 1)),
     call_id TEXT NOT NULL DEFAULT '',
-    text TEXT NOT NULL
+    text TEXT NOT NULL,
+    part INTEGER NOT NULL DEFAULT 0 CHECK(part IN (0, 1, 2))
 );
 CREATE INDEX IF NOT EXISTS events_addr ON events(session_id, turn, n);
 CREATE INDEX IF NOT EXISTS events_call ON events(session_id, call_id);
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text, tool, content='events', content_rowid='rowid', tokenize='unicode61');
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts_results USING fts5(text, tool, content='events', content_rowid='rowid', tokenize='unicode61');
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts_sub USING fts5(text, tool, content='events', content_rowid='rowid', tokenize='unicode61');
 "#
 
 /// The open cache. Close it with `Index.close`.
@@ -70,8 +101,10 @@ pub linear struct Index {
     db: bsqlite.Database
     /// Whether a term is very common (see `Index.is_common`), cached per connection.
     common: Map<str, bool> = Map.new()
-    /// The event count the `common` verdicts were made at.
+    /// The highest event row ID the `common` verdicts were made at.
     common_at: u64 = 0
+    /// Rows of `events_fts` (part 0) when `common_at` was taken.
+    common_total: u64 = 0
 }
 
 /// `$XDG_CACHE_HOME/threadhop/index.db`, else `~/.cache/threadhop/index.db`.
@@ -495,23 +528,37 @@ fn apply_batch(mut db: bsqlite.Database, pos: SourcePos, batch: threadhop.adapte
     for id in batch.resets { drop_session(mut db, id)? }
     claim_sessions(mut db, pos.path, batch)?
     for m in batch.sessions { upsert_session(mut db, m, pos)? }
-    let ins = db.prepare("INSERT INTO events(session_id, turn, n, kind, ts, tool, paths, is_error, call_id, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
-    let fts = match try db.prepare("INSERT INTO events_fts(rowid, text, tool) VALUES (?, ?, ?)") {
+    for l in batch.links {
+        if l.child.is_empty() || l.parent.is_empty() { continue }
+        let _ = db.exec_params("INSERT OR REPLACE INTO links(child_id, parent_id, call_id, agent, source_path) VALUES (?, ?, ?, ?, ?)",
+            [text(l.child), text(l.parent), text(l.call_id), text(l.agent), text(pos.path)])?
+    }
+    let ins = db.prepare("INSERT INTO events(session_id, turn, n, kind, ts, tool, paths, is_error, call_id, text, part) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+    let f0 = match try db.prepare("INSERT INTO ${FTS_TABLES[0]}(rowid, text, tool) VALUES (?, ?, ?)") {
         .Ok(f) => f,
         .Err(e) => { let _ = finish_statement(move ins, mut db); fail e }
     }
+    let f1 = match try db.prepare("INSERT INTO ${FTS_TABLES[1]}(rowid, text, tool) VALUES (?, ?, ?)") {
+        .Ok(f) => f,
+        .Err(e) => { let _ = finish_statement(move ins, mut db); let _ = finish_statement(move f0, mut db); fail e }
+    }
+    let f2 = match try db.prepare("INSERT INTO ${FTS_TABLES[2]}(rowid, text, tool) VALUES (?, ?, ?)") {
+        .Ok(f) => f,
+        .Err(e) => { let _ = finish_statement(move ins, mut db); let _ = finish_statement(move f0, mut db); let _ = finish_statement(move f1, mut db); fail e }
+    }
     let trn = match try db.prepare("INSERT OR REPLACE INTO turns(session_id, n, started_at, outline_line) VALUES (?, ?, ?, ?)") {
         .Ok(t) => t,
-        .Err(e) => { let _ = finish_statement(move ins, mut db); let _ = finish_statement(move fts, mut db); fail e }
+        .Err(e) => {
+            let _ = finish_statement(move ins, mut db); let _ = finish_statement(move f0, mut db)
+            let _ = finish_statement(move f1, mut db); let _ = finish_statement(move f2, mut db)
+            fail e
+        }
     }
-    let res = try insert_events(mut db, mut ins, mut fts, mut trn, pos, batch)
-    let e1 = finish_statement(move ins, mut db)
-    let e2 = finish_statement(move fts, mut db)
-    let e3 = finish_statement(move trn, mut db)
+    let res = try insert_events(mut db, mut ins, mut f0, mut f1, mut f2, mut trn, pos, batch)
+    let errs = [finish_statement(move ins, mut db), finish_statement(move f0, mut db), finish_statement(move f1, mut db),
+        finish_statement(move f2, mut db), finish_statement(move trn, mut db)]
     let report = match res { .Ok(r) => r, .Err(e) => fail e }
-    if e1 is .Some(e) { fail e }
-    if e2 is .Some(e) { fail e }
-    if e3 is .Some(e) { fail e }
+    for e in errs { if e is .Some(x) { fail x } }
     report
 }
 
@@ -565,8 +612,9 @@ struct TurnBuf {
     evs: Vec<threadhop.model.Event>
 }
 
-fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut fts: bsqlite.Statement, mut trn: bsqlite.Statement, pos: SourcePos, batch: threadhop.adapters.Batch) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error } {
+fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut f0: bsqlite.Statement, mut f1: bsqlite.Statement, mut f2: bsqlite.Statement, mut trn: bsqlite.Statement, pos: SourcePos, batch: threadhop.adapters.Batch) -> IngestReport needs { std.sys.Fs } fails { bsqlite.Error } {
     let tails: Map<str, Tail> = Map.new()
+    let children: Set<str> = Set.new()
     let calls: Map<str, str> = Map.new()
     let bufs: Vec<TurnBuf> = []
     let at: Map<str, u64> = Map.new()
@@ -578,6 +626,7 @@ fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut fts: 
             let meta = threadhop.adapters.SessionMeta { id: ev.session.clone() }
             upsert_session(mut db, meta, pos)?
             tails.insert(ev.session.clone(), load_tail(mut db, ev.session)?)
+            if is_child(mut db, ev.session)? { children.insert(ev.session.clone()) }
         }
         let tail = tails.get(ev.session) ?? Tail { turn: 0, n: 0, rowid: 0, kind: .None }
         if ev.append && tail.rowid > 0 && tail.kind is .Some(k) && k == ev.kind {
@@ -608,10 +657,12 @@ fn insert_events(mut db: bsqlite.Database, mut ins: bsqlite.Statement, mut fts: 
             }
         }
         let paths = std.text.join(ev.paths, "\n")
+        let part = part_of(ev.kind, children.contains(ev.session))
         run_statement(mut ins, mut db, [text(ev.session), int(turn), int(n), text(ev.kind.name()), text(ev.ts), text(tool),
-            text(paths), int(if ev.is_error { 1 } else { 0 }), text(ev.call_id), text(ev.text)])?
+            text(paths), int(if ev.is_error { 1 } else { 0 }), text(ev.call_id), text(ev.text), int(part)])?
         let rowid = db.last_insert_rowid()
-        run_statement(mut fts, mut db, [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(ev.text)), text(threadhop.tokens.index_text(tool))])?
+        let fts_vals = [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(ev.text)), text(threadhop.tokens.tool_token(tool))]
+        if part == 0 { run_statement(mut f0, mut db, fts_vals)? } else if part == 1 { run_statement(mut f1, mut db, fts_vals)? } else { run_statement(mut f2, mut db, fts_vals)? }
         tails.insert(ev.session.clone(), Tail { turn, n, rowid, kind: .Some(ev.kind) })
         let bi = turn_buf(mut bufs, mut at, mut sessions, ev.session, turn, n == 1)
         if bufs[bi].complete {
@@ -655,29 +706,38 @@ fn turn_buf(mut bufs: Vec<TurnBuf>, mut at: Map<str, u64>, mut sessions: Vec<str
     bufs.len() - 1
 }
 
+fn is_child(mut db: bsqlite.Database, session: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT parent_id FROM sessions WHERE id = ?", [text(session)])?
+    rs.len() > 0 && !cell_str(rs, 0, 0).is_empty()
+}
+
 fn call_tool(mut db: bsqlite.Database, session: str, call_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params("SELECT tool FROM events WHERE session_id = ? AND call_id = ? AND kind = 'tool_call' ORDER BY rowid DESC LIMIT 1", [text(session), text(call_id)])?
     if rs.len() == 0 { "" } else { cell_str(rs, 0, 0) }
 }
 
 fn append_text(mut db: bsqlite.Database, rowid: i64, more: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params("SELECT text, tool FROM events WHERE rowid = ?", [bsqlite.OwnedVal.Int(rowid)])?
+    let rs = db.query_params("SELECT text, tool, part FROM events WHERE rowid = ?", [bsqlite.OwnedVal.Int(rowid)])?
     let old = cell_str(rs, 0, 0)
     let tool = cell_str(rs, 0, 1)
+    let t = fts_table(cell_i64(rs, 0, 2))
     let new = old.clone()
     new.push("\n\n")
     new.push(more)
-    let _ = db.exec_params("INSERT INTO events_fts(events_fts, rowid, text, tool) VALUES ('delete', ?, ?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(old)), text(threadhop.tokens.index_text(tool))])?
+    let _ = db.exec_params("INSERT INTO ${t}(${t}, rowid, text, tool) VALUES ('delete', ?, ?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(old)), text(threadhop.tokens.tool_token(tool))])?
     let _ = db.exec_params("UPDATE events SET text = ? WHERE rowid = ?", [text(new), bsqlite.OwnedVal.Int(rowid)])?
-    let _ = db.exec_params("INSERT INTO events_fts(rowid, text, tool) VALUES (?, ?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(new)), text(threadhop.tokens.index_text(tool))])?
+    let _ = db.exec_params("INSERT INTO ${t}(rowid, text, tool) VALUES (?, ?, ?)", [bsqlite.OwnedVal.Int(rowid), text(threadhop.tokens.index_text(new)), text(threadhop.tokens.tool_token(tool))])?
 }
 
+/// The FTS table of a stored `part`.
+fn fts_table(part: i64) -> str { FTS_TABLES[if part == 1 { 1 } else if part == 2 { 2 } else { 0 }].clone() }
+
 fn upsert_session(mut db: bsqlite.Database, m: threadhop.adapters.SessionMeta, pos: SourcePos) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params("SELECT cwd, title, started_at, updated_at FROM sessions WHERE id = ?", [text(m.id)])?
+    let rs = db.query_params("SELECT cwd, title, started_at, updated_at, parent_id, agent FROM sessions WHERE id = ?", [text(m.id)])?
     if rs.len() == 0 {
         let _ = db.exec_params(
-            "INSERT INTO sessions(id, harness, source_path, cwd, title, started_at, updated_at, turn_count) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-            [text(m.id), text(pos.harness.name()), text(pos.path), text(m.cwd), text(m.title), text(m.started_at), text(m.updated_at)],
+            "INSERT INTO sessions(id, harness, source_path, cwd, title, started_at, updated_at, turn_count, parent_id, agent) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            [text(m.id), text(pos.harness.name()), text(pos.path), text(m.cwd), text(m.title), text(m.started_at), text(m.updated_at), text(m.parent), text(m.agent)],
         )?
         return
     }
@@ -685,22 +745,29 @@ fn upsert_session(mut db: bsqlite.Database, m: threadhop.adapters.SessionMeta, p
     let title = cell_str(rs, 0, 1)
     let started = cell_str(rs, 0, 2)
     let updated = cell_str(rs, 0, 3)
+    let parent = cell_str(rs, 0, 4)
+    let agent = cell_str(rs, 0, 5)
+    // A session that already has events keeps its parent (the FTS table of its events
+    // depends on it); `parent` is only set on a session's first batch or while it is empty.
+    if parent.is_empty() && !m.parent.is_empty() && load_tail(mut db, m.id)?.turn == 0 { parent = m.parent.clone() }
+    if !m.agent.is_empty() { agent = m.agent.clone() }
     // The first working directory wins; the newest title wins.
     if cwd.is_empty() { cwd = m.cwd.clone() }
     if !m.title.is_empty() { title = m.title.clone() }
     if started.is_empty() || (!m.started_at.is_empty() && m.started_at < started) { started = m.started_at.clone() }
     if m.updated_at > updated { updated = m.updated_at.clone() }
     let _ = db.exec_params(
-        "UPDATE sessions SET source_path = ?, cwd = ?, title = ?, started_at = ?, updated_at = ? WHERE id = ?",
-        [text(pos.path), text(cwd), text(title), text(started), text(updated), text(m.id)],
+        "UPDATE sessions SET source_path = ?, cwd = ?, title = ?, started_at = ?, updated_at = ?, parent_id = ?, agent = ? WHERE id = ?",
+        [text(pos.path), text(cwd), text(title), text(started), text(updated), text(parent), text(agent), text(m.id)],
     )?
 }
 
 /// Drops a session's events (and their FTS rows), turns and session row.
 fn drop_session(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params("SELECT rowid, text, tool FROM events WHERE session_id = ?", [text(id)])?
+    let rs = db.query_params("SELECT rowid, text, tool, part FROM events WHERE session_id = ?", [text(id)])?
     for r in 0..rs.len() {
-        let _ = db.exec_params("INSERT INTO events_fts(events_fts, rowid, text, tool) VALUES ('delete', ?, ?, ?)", [bsqlite.OwnedVal.Int(cell_i64(rs, r, 0)), text(threadhop.tokens.index_text(cell_str(rs, r, 1))), text(threadhop.tokens.index_text(cell_str(rs, r, 2)))])?
+        let t = fts_table(cell_i64(rs, r, 3))
+        let _ = db.exec_params("INSERT INTO ${t}(${t}, rowid, text, tool) VALUES ('delete', ?, ?, ?)", [bsqlite.OwnedVal.Int(cell_i64(rs, r, 0)), text(threadhop.tokens.index_text(cell_str(rs, r, 1))), text(threadhop.tokens.tool_token(cell_str(rs, r, 2)))])?
     }
     let _ = db.exec_params("DELETE FROM events WHERE session_id = ?", [text(id)])?
     let _ = db.exec_params("DELETE FROM turns WHERE session_id = ?", [text(id)])?
@@ -710,6 +777,7 @@ fn drop_session(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { 
 fn drop_source_sessions(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params("SELECT id FROM sessions WHERE source_path = ?", [text(path)])?
     for r in 0..rs.len() { drop_session(mut db, cell_str(rs, r, 0))? }
+    let _ = db.exec_params("DELETE FROM links WHERE source_path = ?", [text(path)])?
     let _ = db.exec_params("DELETE FROM sources WHERE path = ?", [text(path)])?
 }
 
@@ -934,18 +1002,9 @@ fn rebuild_turn(mut db: bsqlite.Database, session: str, turn: u64) needs { std.s
 // ---------------------------------------------------------------------------
 
 pub fn Index.session(mut ix: Index, id: str) -> Option<threadhop.model.Session> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = ix.db.query_params("SELECT id, harness, source_path, cwd, title, started_at, updated_at, turn_count FROM sessions WHERE id = ?", [text(id)])?
+    let rs = ix.db.query_params("SELECT ${SESSION_COLUMNS} FROM sessions WHERE id = ?", [text(id)])?
     if rs.len() == 0 { return .None }
-    .Some(threadhop.model.Session {
-        id: cell_str(rs, 0, 0),
-        harness: threadhop.model.Harness.parse(cell_str(rs, 0, 1)) ?? .Claude,
-        source_path: cell_str(rs, 0, 2),
-        cwd: cell_str(rs, 0, 3),
-        title: cell_str(rs, 0, 4),
-        started_at: cell_str(rs, 0, 5),
-        updated_at: cell_str(rs, 0, 6),
-        turn_count: cell_i64(rs, 0, 7).to_u64(),
-    })
+    .Some(session_row(rs, 0))
 }
 
 /// Every event of a session in turn and event order.
@@ -976,14 +1035,18 @@ pub fn Index.count(mut ix: Index, sql: str) -> u64 needs { std.sys.Fs } fails { 
     cell_i64(rs, 0, 0).to_u64()
 }
 
-/// Events matching an FTS5 expression, best BM25 first. Quote user terms before passing them.
+/// Events matching an FTS5 expression in any FTS table (main sessions, their tool results and
+/// subagents), best BM25 first within each table. Quote user terms before passing them.
 pub fn Index.match_events(mut ix: Index, expr: str, limit: u64) -> Vec<threadhop.model.Event> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = ix.db.query_params(
-        "SELECT e.session_id, e.turn, e.n, e.kind, e.ts, e.tool, e.paths, e.is_error, e.call_id, e.text FROM events_fts JOIN events e ON e.rowid = events_fts.rowid WHERE events_fts MATCH ? ORDER BY ${BM25} LIMIT ?",
-        [text(expr), int(limit)],
-    )?
     let out: Vec<threadhop.model.Event> = []
-    for r in 0..rs.len() { out.push(event_row(rs, r)) }
+    for t in FTS_TABLES {
+        if out.len() >= limit { break }
+        let rs = ix.db.query_params(
+            "SELECT e.session_id, e.turn, e.n, e.kind, e.ts, e.tool, e.paths, e.is_error, e.call_id, e.text FROM ${t} JOIN events e ON e.rowid = ${t}.rowid WHERE ${t} MATCH ? ORDER BY ${bm25_of(t)} LIMIT ?",
+            [text(expr), int(limit - out.len())],
+        )?
+        for r in 0..rs.len() { out.push(event_row(rs, r)) }
+    }
     out
 }
 
@@ -992,6 +1055,9 @@ pub fn Index.match_events(mut ix: Index, expr: str, limit: u64) -> Vec<threadhop
 /// one in the text: a name like `exec_command` must not make every shell event a good match
 /// for "command".
 pub const BM25: str = "bm25(events_fts, 1.0, 0.2)"
+
+/// `BM25` for another FTS table.
+pub fn bm25_of(table: str) -> str { "bm25(${table}, 1.0, 0.2)" }
 
 /// `"term"` with inner quotes doubled: a safe FTS5 phrase for one user term.
 pub fn quote_term(term: str) -> str {

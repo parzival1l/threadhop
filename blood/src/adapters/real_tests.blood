@@ -28,8 +28,29 @@ fn real_sessions() -> Vec<RealSession> {
     ]
 }
 
-/// Subagent sessions that have their own files or rows; none may be indexed.
-const REAL_SUBAGENTS: [str; 5] = ["01a2cf6c-a804-7e62-abab-ea295297fb51", "ses_d30928e5affeh8IU59WlYWqyNV", "ses_d30923a68ffewYGWL8dh8glfF4", "ecc8ef21-cbc7-491c-ab51-c0c076fa72c9", "2e5c4dae-0b38-43cf-bd10-3f7bf2173f90"]
+/// A subagent session: its own file or row, indexed as a child of the session that spawned it.
+struct RealChild {
+    id: str
+    parent: str
+    harness: threadhop.model.Harness
+    /// The word of its delegated task (sq<h>x for calc, sq<h>w for notes).
+    task: str
+    /// The parent turn that spawned it, and the spawning tool.
+    turn: u64
+    tool: str
+}
+
+fn real_children() -> Vec<RealChild> {
+    [
+        RealChild { id: "ad3f459adc3be273a", parent: "11111111-1111-4111-8111-111111111111", harness: .Claude, task: "sqclaudex", turn: 3, tool: "Agent" },
+        RealChild { id: "abcef0aa9c4df45b9", parent: "22222222-2222-4222-8222-222222222222", harness: .Claude, task: "sqclaudew", turn: 2, tool: "Agent" },
+        RealChild { id: "01a2cf6c-a804-7e62-abab-ea295297fb51", parent: "01a2cf6c-8990-7061-bbb6-0f4445e5c06a", harness: .Codex, task: "sqcodexw", turn: 2, tool: "spawn_agent" },
+        RealChild { id: "ses_d30928e5affeh8IU59WlYWqyNV", parent: "ses_d3092f8b4ffeZcndMVojP8cElF", harness: .Opencode, task: "sqopencodex", turn: 3, tool: "task" },
+        RealChild { id: "ses_d30923a68ffewYGWL8dh8glfF4", parent: "ses_d30925588ffe6X1ZfzCaeS64gt", harness: .Opencode, task: "sqopencodew", turn: 2, tool: "task" },
+        RealChild { id: "ecc8ef21-cbc7-491c-ab51-c0c076fa72c9", parent: "2beee71b-f985-4f0d-8760-2e94c8691ea0", harness: .Antigravity, task: "sqantigravx", turn: 3, tool: "invoke_subagent" },
+        RealChild { id: "2e5c4dae-0b38-43cf-bd10-3f7bf2173f90", parent: "11eef227-a69a-4501-b549-b79dcaaf2abf", harness: .Antigravity, task: "sqantigravw", turn: 2, tool: "invoke_subagent" },
+    ]
+}
 
 /// The prompt as the harness stored it. `opencode run` quotes an argument holding a space
 /// (packages/opencode/src/cli/cmd/run.ts @ v1.19.6), so OpenCode's prompts carry the quotes.
@@ -89,8 +110,8 @@ test "real history: turns, prompts, replies, ✗→✓, paths; subagents, inject
         // Every record is either read or known to carry nothing: none counts as skipped.
         assert r.skipped == 0
         assert ix.count("SELECT coalesce(sum(skipped), 0) FROM sources")? == 0
-        assert ix.count("SELECT count(*) FROM sessions")? == 8
-        for sub in REAL_SUBAGENTS { assert ix.session(sub)?.is_none() }
+        assert ix.count("SELECT count(*) FROM sessions WHERE parent_id = ''")? == 8
+        assert ix.count("SELECT count(*) FROM sessions")? == 8 + real_children().len()
 
         for s in real_sessions() {
             let sess = match ix.session(s.id)? { .Some(x) => x, .None => { assert false; continue } }
@@ -153,6 +174,40 @@ test "real history: turns, prompts, replies, ✗→✓, paths; subagents, inject
                     for sub in ["x", "y", "w", "v"] { assert !e.text.contains("sq${s.word}${sub}") }
                 }
             }
+        }
+    }
+}
+
+test "real history: every subagent is a child session linked to the call that spawned it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-real")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ix = threadhop.index.Index.open(dir.join("cache/index.db")?)?
+        defer threadhop.index.Index.close(move ix)
+        let r = ix.refresh(real_roots(copy_opencode(dir, "${REAL}/opencode", false)?))?
+        assert r.errors.len() == 0
+        for c in real_children() {
+            let sess = match ix.session(c.id)? { .Some(x) => x, .None => { assert false; continue } }
+            assert sess.harness == c.harness
+            assert sess.parent_id == c.parent
+            assert sess.turn_count >= 1
+            let evs = ix.session_events(c.id)?
+            // The delegated task is the child's first prompt; its own work follows.
+            assert evs[0].kind == .Prompt
+            assert evs[0].text.contains(c.task)
+            assert evs.len() > 1
+            // Its events are kept out of the default search table.
+            assert ix.count("SELECT count(*) FROM events WHERE session_id = '${c.id}' AND part != 2")? == 0
+            // The spawning call: a tool call of the parent turn that asked for a subagent.
+            let (turn, n) = ix.spawn_event(c.parent, c.id)?
+            assert turn == c.turn
+            let spawn = ix.events_span(c.parent, turn, n, turn)?
+            assert spawn[0].n == n
+            assert spawn[0].kind == .ToolCall
+            assert spawn[0].tool == c.tool
+            let kids = ix.children(c.parent)?
+            assert kids.len() == 1
+            assert kids[0].session.id == c.id && kids[0].turn == c.turn && kids[0].event == n
         }
     }
 }

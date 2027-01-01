@@ -83,6 +83,10 @@ pub struct Session {
     pub started_at: str
     pub updated_at: str
     pub turn_count: u64
+    /// The session that spawned this one, for a subagent ("" for a main session).
+    pub parent_id: str = ""
+    /// A subagent's type, role or name ("" when unknown).
+    pub agent: str = ""
 }
 
 /// The text before the first newline (all of it when there is none).

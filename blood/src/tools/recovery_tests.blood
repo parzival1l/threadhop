@@ -61,11 +61,11 @@ test "server: a cache deleted or corrupted under it is rebuilt on the next call"
         let srv = threadhop.server.Server.new(cache(home), roots(home))
         defer threadhop.server.Server.close(move srv)
         let q = "{\"query\":\"gamma\"}"
-        assert addrs(srv.call("find", q, NOW, home).text).len() == 4
+        assert addrs(srv.call("find", q, NOW, home).text).len() == 3
         remove_cache_files(cache(home))
         let after_delete = srv.call("find", q, NOW + 2_000_000_000, home)
         assert !after_delete.is_error
-        assert addrs(after_delete.text).len() == 4
+        assert addrs(after_delete.text).len() == 3
         assert (try std.sys.Fs.stat(cache(home))).is_ok()
         // Garbage over the header.
         let fd = std.sys.Fs.open(cache(home), .ReadWrite)?
@@ -74,7 +74,7 @@ test "server: a cache deleted or corrupted under it is rebuilt on the next call"
         assert wrote.is_ok()
         let after_corrupt = srv.call("find", q, NOW + 4_000_000_000, home)
         assert !after_corrupt.is_error
-        assert addrs(after_corrupt.text).len() == 4
+        assert addrs(after_corrupt.text).len() == 3
     }
 }
 
@@ -86,7 +86,7 @@ test "server: a cache another connection holds busy is waited for, never called 
         corpus(home)?
         let srv = threadhop.server.Server.new(cache(home), roots(home))
         defer threadhop.server.Server.close(move srv)
-        assert addrs(srv.call("find", "{\"query\":\"gamma\"}", NOW, home).text).len() == 4
+        assert addrs(srv.call("find", "{\"query\":\"gamma\"}", NOW, home).text).len() == 3
         // Another connection reads inside a transaction while a source grows.
         let other = bsqlite.Database.open(cache(home))?
         defer bsqlite.Database.close(move other)
