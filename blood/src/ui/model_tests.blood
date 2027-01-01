@@ -178,7 +178,7 @@ test "y copies the focused pane's address" {
     assert !empty.status.is_empty()
 }
 
-test "tab cycles the panes, and includes the results only while they are open" {
+test "tab cycles the panes, skipping the turn navigator while it is hidden" {
     let s = loaded()
     s.focus_next(false)
     assert s.focus == .Turns
@@ -188,16 +188,119 @@ test "tab cycles the panes, and includes the results only while they are open" {
     assert s.focus == .Sessions
     s.focus_next(true)
     assert s.focus == .Events
-    s.set_hits("q", [])
-    assert s.focus == .Results
-    assert s.back == .Events
+    s.focus_side(false)
+    assert s.focus == .Turns
+    // Hiding the navigator moves its focus to the transcript and drops it from the order.
+    s.toggle_outline()
+    assert !s.outline_open
+    assert s.focus == .Events
+    s.focus_side(false)
+    assert s.focus == .Sessions
+    s.focus_side(true)
+    assert s.focus == .Events
     s.focus_next(false)
     assert s.focus == .Sessions
-    s.focus_next(true)
-    assert s.focus == .Results
-    s.close_results()
+    s.focus_next(false)
     assert s.focus == .Events
-    assert !s.results_open
+    s.focus_pane(.Turns)
+    assert s.focus == .Events
+    s.toggle_outline()
+    s.focus_pane(.Turns)
+    assert s.focus == .Turns
+}
+
+test "the search modal keeps the keyboard and gives it back when it closes" {
+    let s = loaded()
+    s.focus = .Events
+    s.set_hits("q", [])
+    assert s.search_open
+    assert s.focus == .Results
+    assert s.back == .Events
+    assert s.scope() == .Search
+    // Tab does not leave an open modal.
+    s.focus_next(false)
+    assert s.focus == .Results
+    s.close_search()
+    assert s.focus == .Events
+    assert !s.search_open
+    // Reopening keeps the last query and hits.
+    s.open_search()
+    assert s.focus == .Results
+    assert s.back == .Events
+    s.close_search()
+    s.open_help()
+    assert s.scope() == .Help
+    s.open_search()
+    assert !s.help_open
+}
+
+test "typing in the open search modal searches as you type" {
+    let s = loaded()
+    s.set_query("ignored while closed")
+    assert s.pending.is_empty()
+    s.open_search()
+    s.set_query("lo")
+    assert s.take_pending() == [Req.Search { query: "lo" }]
+    s.set_query(" login ")
+    assert s.take_pending() == [Req.Search { query: "login" }]
+    // No letters or digits: nothing to search for.
+    s.set_query("--")
+    assert s.pending.is_empty()
+    s.set_hits("login", [hit("aaaaaaaa-1", 4, 1)])
+    s.set_query("")
+    assert s.hits.is_empty()
+    assert s.pending.is_empty()
+}
+
+test "brackets step the turn from any pane" {
+    let s = loaded()
+    s.focus = .Events
+    s.step_turn(-1)
+    assert s.turn_n() == 3
+    assert s.take_pending() == [Req.Events { session: "aaaaaaaa-1", turn: 3 }]
+    s.step_turn(5)
+    assert s.turn_n() == 4
+    assert s.focus == .Events
+}
+
+test "session activity comes from how recently it was written" {
+    let now = std.time.parse_rfc3339("2026-12-24T10:00:00Z") catch { _ => { assert false; return } }
+    assert activity("2026-12-24T09:59:30Z", now.ns) == .Working
+    assert activity("2026-12-24T09:50:00Z", now.ns) == .Active
+    assert activity("2026-12-24T08:00:00Z", now.ns) == .Idle
+    assert activity("", now.ns) == .Idle
+    assert activity("not a time", now.ns) == .Idle
+    assert Activity.Working.icon() == "◐"
+    assert Activity.Active.icon() == "●"
+    assert Activity.Idle.icon() == "○"
+}
+
+test "the footer shows the focused scope's hints from the registry" {
+    let s = loaded()
+    let f = footer_for(s.scope())
+    assert f[0].keys == "?"
+    assert has_desc(f, "Next / previous session")
+    assert has_desc(f, "Search all sessions")
+    assert !has_desc(f, "Next / previous message")
+    s.focus = .Events
+    let g = footer_for(s.scope())
+    assert has_desc(g, "Next / previous message")
+    assert has_desc(g, "Expand / collapse")
+    assert !has_desc(g, "Next / previous session")
+    let h = footer_for(.Search)
+    assert has_desc(h, "Open result")
+    assert !has_desc(h, "Help")
+    // Every command is in exactly one help section.
+    let n: u64 = 0
+    for grp in help_groups() { let (_, rows) = grp.clone(); n += rows.len() }
+    let help_rows: u64 = 0
+    for c in commands() { if c.scope != .Help { help_rows += 1 } }
+    assert n == help_rows
+}
+
+fn has_desc(cs: Vec<Command>, d: str) -> bool {
+    for c in cs { if c.desc == d { return true } }
+    false
 }
 
 fn hit(session: str, turn: u64, n: u64) -> HitRow {
@@ -210,11 +313,11 @@ test "opening a hit in another session selects it, then its turn, then its event
     s.run_search()
     assert s.take_pending() == [Req.Search { query: "login" }]
     s.set_hits("login", [hit("aaaaaaaa-1", 4, 1), hit("bbbbbbbb-2", 2, 3)])
-    assert s.results_open
+    assert s.search_open
     assert s.focus == .Results
     s.move_by(1)
     s.open_hit()
-    assert !s.results_open
+    assert !s.search_open
     assert s.focus == .Events
     assert s.session_id() == "bbbbbbbb-2"
     assert s.take_pending() == [Req.Turns { session: "bbbbbbbb-2" }]
@@ -295,16 +398,57 @@ test "wrap_text hard-wraps on character boundaries and caps the lines" {
     assert d == "the quick \nbrown fox"
 }
 
-test "card_text collapses tool results to one line and tool calls to their headline" {
+test "tool events collapse to a one-line abbreviation and expand to their text" {
     let r = EventRow { turn: 1, n: 3, kind: .ToolResult, ts: "", tool: "Bash", is_error: true, text: "\nFAIL x\nline 2\nline 3" }
-    let (t1, n1, _) = card_text(r, false, 80)
-    assert t1 == "FAIL x"
-    assert n1 == 1
-    let (_, n2, _) = card_text(r, true, 80)
+    assert tool_summary(r) == "FAIL x"
+    let (t1, n1, _) = block_text(r, false, 80)
+    assert t1.is_empty()
+    assert n1 == 0
+    assert foldable(r, 80)
+    let (_, n2, _) = block_text(r, true, 80)
     assert n2 == 4
+    assert block_height(r, true, 80) > block_height(r, false, 80)
     let c = EventRow { turn: 1, n: 2, kind: .ToolCall, ts: "", tool: "Bash", is_error: false, text: "$ blood test\n{\"command\":\"blood test\"}" }
-    let (t3, _, _) = card_text(c, false, 80)
-    assert t3 == "$ blood test"
+    assert tool_summary(c) == "$ blood test"
+    let one = EventRow { turn: 1, n: 4, kind: .ToolResult, ts: "", tool: "Edit", is_error: false, text: "ok" }
+    assert !foldable(one, 80)
+}
+
+test "prompts and replies preview a few lines and thinking fewer" {
+    let long: str = ""
+    for i in 0..30u64 { long.push("line ${i}\n") }
+    let p = EventRow { turn: 1, n: 1, kind: .Prompt, ts: "", tool: "", is_error: false, text: long.clone() }
+    let (_, n, more) = block_text(p, false, 80)
+    assert n == 12
+    assert more
+    let t = EventRow { turn: 1, n: 2, kind: .Thinking, ts: "", tool: "", is_error: false, text: long }
+    let (_, m, _) = block_text(t, false, 80)
+    assert m == 3
+    let (_, all, cut) = block_text(p, true, 80)
+    assert all == 30
+    assert !cut
+}
+
+test "consecutive tool events group into one block" {
+    let s = loaded()
+    // prompt | call, result ✗ | thinking | call, result | reply
+    assert block_groups(s, 0) == [(0, 1), (1, 3), (3, 4), (4, 6), (6, 7)]
+    assert block_groups(s, 2) == [(2, 3), (3, 4), (4, 6), (6, 7)]
+    s.toggle_kind(kind_ix(.Thinking))
+    assert block_groups(s, 0) == [(0, 1), (1, 5), (5, 6)]
+}
+
+test "highlight_runs marks the query words in a snippet" {
+    let r = highlight_runs("Fix the Ledger reconciler", ["ledger", "fix"])
+    assert r.len() == 4
+    assert r[0] == ("Fix", true)
+    assert r[1] == (" the ", false)
+    assert r[2] == ("Ledger", true)
+    assert r[3] == (" reconciler", false)
+    let u = highlight_runs("é ledger é", ["ledger"])
+    assert u.len() == 3
+    assert u[1] == ("ledger", true)
+    assert highlight_runs("nothing", ["zzz"]) == [("nothing", false)]
 }
 
 test "events_top keeps the selected card in view" {
@@ -325,6 +469,13 @@ test "command-line options" {
     apply_opts(mut s, o)
     assert s.kinds == [true, false, false, false, true]
     assert s.take_pending() == [Req.Search { query: "fts rebuild" }]
+    let o2 = parse_args(["--size", "1280x800", "--light", "--no-outline", "--keys"])
+    assert o2.error.is_empty()
+    assert o2.w == 1280.0 && o2.h == 800.0
+    let s2 = State {}
+    apply_opts(mut s2, o2)
+    assert s2.light && !s2.outline_open && s2.help_open
+    assert !parse_args(["--size", "big"]).error.is_empty()
     assert !parse_args(["--bogus"]).error.is_empty()
     assert !parse_args(["--search"]).error.is_empty()
 }

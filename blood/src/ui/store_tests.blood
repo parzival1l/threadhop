@@ -62,7 +62,7 @@ test "a search hit jumps to its session, turn and event" {
         s.query = "test_offsets FAILED"
         s.run_search()
         let _ = st.serve(mut s)
-        assert s.results_open
+        assert s.search_open
         assert !s.hits.is_empty()
         let h = s.hits[0].clone()
         assert h.session == CLAUDE_SID

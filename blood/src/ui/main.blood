@@ -15,12 +15,18 @@ const USAGE: str = """
       --kinds LIST       event kinds to show: prompt,reply,thinking,tool_call,tool_result
       --tool NAME        only tool calls and results of this tool
       --expand           expand the selected event
-      --focus PANE       sessions, turns, events or results
+      --focus PANE       sessions, turns or events
+      --no-outline       start with the turn navigator hidden
+      --light            OpenCode light instead of dark
+      --size WxH         initial window size in points (default 1360x840)
+      --keys             open the keyboard shortcuts overlay
       --no-refresh       read the cache as it is, without indexing new history
 
     Keys: j/k or arrows move, tab and h/l switch panes, enter opens, space expands,
-    y copies the selected address, / searches, f filters sessions, t filters tools,
-    1-5 toggle event kinds (0 shows all), r refreshes, q quits.
+    y (Cmd+C) copies the selected address, / (Cmd+F) searches, o shows the turn
+    navigator, [ and ] step turns, f filters sessions, t filters tools, 1-5 toggle
+    event kinds (0 shows all), T switches light and dark, r refreshes, ? lists every
+    key, q (Cmd+Q) quits.
     """
 
 /// Seconds between automatic refreshes.
@@ -35,6 +41,11 @@ pub struct Opts {
     pub expand: bool = false
     pub focus: str = ""
     pub refresh: bool = true
+    pub outline: bool = true
+    pub light: bool = false
+    pub keys: bool = false
+    pub w: f32 = 1360.0
+    pub h: f32 = 840.0
     pub help: bool = false
     pub error: str = ""
 }
@@ -47,7 +58,7 @@ pub fn parse_args(args: [str]) -> Opts {
     while i < args.len() {
         let a = args[i].clone()
         let val = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
-        let takes = a == "--search" || a == "--filter" || a == "--kinds" || a == "--tool" || a == "--focus" || a == "--open" || a == "--headless-render" || a == "--frames"
+        let takes = a == "--search" || a == "--filter" || a == "--kinds" || a == "--tool" || a == "--focus" || a == "--open" || a == "--size" || a == "--headless-render" || a == "--frames"
         if takes && i + 1 >= args.len() { o.error = "${a} needs a value"; return o }
         if a == "--search" { o.search = val.clone() }
         else if a == "--filter" { o.filter = val.clone() }
@@ -55,8 +66,19 @@ pub fn parse_args(args: [str]) -> Opts {
         else if a == "--tool" { o.tool = val.clone() }
         else if a == "--focus" { o.focus = val.clone() }
         else if a == "--open" { o.address = val.clone() }
+        else if a == "--size" {
+            let parts = val.split("x")
+            let w = if parts.len() == 2 { std.num.parse_u64(parts[0].trim()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } } else { 0 }
+            let h = if parts.len() == 2 { std.num.parse_u64(parts[1].trim()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } } else { 0 }
+            if w < 900 || h < 520 || w > 8000 || h > 8000 { o.error = "--size wants WxH in points, at least 900x520, e.g. 1280x800"; return o }
+            o.w = w.to_f32()
+            o.h = h.to_f32()
+        }
         else if a == "--expand" { o.expand = true }
         else if a == "--no-refresh" { o.refresh = false }
+        else if a == "--no-outline" { o.outline = false }
+        else if a == "--light" { o.light = true }
+        else if a == "--keys" { o.keys = true }
         else if a == "--help" || a == "-h" { o.help = true }
         else if a == "--headless-render" || a == "--frames" || a == "--headless-daemon" { }
         else if a.starts_with("-") { o.error = "unknown option ${a}"; return o }
@@ -77,7 +99,10 @@ pub fn apply_opts(mut s: State, o: Opts) {
     }
     if !o.tool.is_empty() { s.tool = o.tool.clone() }
     if !o.search.is_empty() { s.query = o.search.clone(); s.pending.push(.Search { query: o.search.clone() }) }
-    if o.focus == "turns" { s.focus = .Turns }
+    s.outline_open = o.outline
+    s.light = o.light
+    s.help_open = o.keys
+    if o.focus == "turns" { s.focus_pane(.Turns) }
     if o.focus == "events" { s.focus = .Events }
     if o.focus == "sessions" { s.focus = .Sessions }
 }
@@ -101,7 +126,7 @@ pub fn Store.open_address(mut st: Store, mut s: State, address: str) needs { std
                         .Span { turn, n, .. } => (turn, n, .Events),
                     }
                     s.jump = .Some(Jump { session: res.session.id.clone(), turn, n })
-                    s.focus = focus
+                    s.focus_pane(focus)
                 }
                 .Err(m) => s.status = threadhop.model.first_line(m),
             }
@@ -123,19 +148,47 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdi
     s.pending.push(.Sessions)
     let _ = st.serve(mut s)
     if o.expand { s.toggle_expand() }
-    let code = provide { ui.WindowHost } { run_window(mut s, mut st, o.refresh) }
+    let code = provide { ui.WindowHost } { run_window(mut s, mut st, o.refresh, ui.Size { w: o.w, h: o.h }) }
     if code == 2 { std.sys.Stdio.eprintln("threadhop-ui: could not open a window (no display, or the GPU renderer is missing)") }
     code
 }
 
-fn run_window(mut s: State, mut st: Store, auto: bool) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+/// The main window: a standard titled window in the palette's appearance, no smaller than the
+/// two panes need.
+pub fn window_spec(light: bool, size: ui.Size) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: size, min: .Some(ui.Size { w: 900.0, h: 520.0 }) }
+        theme: if light { .Light } else { .Dark }
+    }
+}
+
+/// Reads the room the native title bar takes (the macOS traffic lights over a transparent
+/// title bar; nothing on Linux, headless or in full screen) into the state. True when it
+/// changed.
+fn sync_chrome(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) -> bool needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let leased = r.take_slot(ix)
+    let ins: ui.TitlebarInsets = ui.TitlebarInsets {}
+    if move leased is .Some(lw) {
+        ins = lw.sh.titlebar_insets()
+        r.restore_slot(ix, move lw)
+    }
+    if ins.top == s.chrome_top && ins.left == s.chrome_left { return false }
+    s.chrome_top = ins.top
+    s.chrome_left = ins.left
+    true
+}
+
+fn run_window(mut s: State, mut st: Store, auto: bool, size: ui.Size) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let opened = false
     loop {
-        let more = r.next(mut s, { _st0, mut sh =>
-            sh.window(ui.app.MAIN, "ThreadHop", 1360.0, 840.0)
+        let more = r.next(mut s, { st0, mut sh =>
+            sh.window_with(ui.app.MAIN, window_title(st0), window_spec(st0.light, size))
             sh.on_close(Msg.Quit)
+            // Cmd+Q and Quit ThreadHop in the app menu.
+            sh.on_quit(Msg.Quit)
             if auto { sh.every("refresh", std.time.seconds(AUTO_REFRESH_S), Msg.AutoRefresh) }
         }, { _w, st1, mut v => draw(st1, mut v) }, update)
         if !opened {
@@ -143,6 +196,7 @@ fn run_window(mut s: State, mut st: Store, auto: bool) -> u8 needs { ui.WindowHo
             opened = true
         }
         if !more { break }
+        if sync_chrome(mut r, mut s) { r.invalidate(ui.app.MAIN) }
         if s.pending.is_empty() { continue }
         s.now_ns = std.sys.Clock.wall().ns
         let copies = st.serve(mut s)

@@ -1,0 +1,70 @@
+namespace threadhop.ui
+
+// The OpenCode palette the Python TUI ships as `threadhop_core/tui/theme/vendored/opencode.json`,
+// named the way that TUI's Textual stylesheets use it: `panel` is `backgroundPanel`, `surface`
+// is `backgroundElement`, and `accent` (purple) marks focus and prompts while `success`
+// (green) marks replies and `warning` (orange) the selected message.
+
+pub struct Palette {
+    pub dark: bool
+    /// `background`: the window.
+    pub bg: ui.Color
+    /// `backgroundPanel`: modals, the footer and section headers.
+    pub panel: ui.Color
+    /// `backgroundElement`: tool blocks and fields.
+    pub surface: ui.Color
+    pub border: ui.Color
+    pub border_active: ui.Color
+    pub border_subtle: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub primary: ui.Color
+    pub secondary: ui.Color
+    pub accent: ui.Color
+    pub error: ui.Color
+    pub warning: ui.Color
+    pub success: ui.Color
+    pub info: ui.Color
+}
+
+fn hex(v: u32) -> ui.Color {
+    ui.Color.srgb(((v >> 16) & 0xff).to_u8(), ((v >> 8) & 0xff).to_u8(), (v & 0xff).to_u8(), 1.0)
+}
+
+/// OpenCode dark (`darkStep*` in opencode.json).
+pub fn opencode_dark() -> Palette {
+    Palette {
+        dark: true
+        bg: hex(0x0a0a0a), panel: hex(0x141414), surface: hex(0x1e1e1e)
+        border: hex(0x484848), border_active: hex(0x606060), border_subtle: hex(0x3c3c3c)
+        text: hex(0xeeeeee), muted: hex(0x808080)
+        primary: hex(0xfab283), secondary: hex(0x5c9cf5), accent: hex(0x9d7cd8)
+        error: hex(0xe06c75), warning: hex(0xf5a742), success: hex(0x7fd88f), info: hex(0x56b6c2)
+    }
+}
+
+/// OpenCode light (`lightStep*` in opencode.json).
+pub fn opencode_light() -> Palette {
+    Palette {
+        dark: false
+        bg: hex(0xffffff), panel: hex(0xfafafa), surface: hex(0xf5f5f5)
+        border: hex(0xb8b8b8), border_active: hex(0xa0a0a0), border_subtle: hex(0xd4d4d4)
+        text: hex(0x1a1a1a), muted: hex(0x8a8a8a)
+        primary: hex(0x3b7dd8), secondary: hex(0x7b5bb6), accent: hex(0xd68c27)
+        error: hex(0xd1383d), warning: hex(0xd68c27), success: hex(0x3d9a57), info: hex(0x318795)
+    }
+}
+
+pub fn palette(light: bool) -> Palette { if light { opencode_light() } else { opencode_dark() } }
+
+/// `c` at `alpha` over the window background (Textual's `$color 15%`).
+pub fn Palette.tint(p: Palette, c: ui.Color, alpha: f32) -> ui.Color { ui.Color.over_srgb(p.bg, c, alpha) }
+
+/// The harness tag colour, from the same palette.
+pub fn Palette.harness(p: Palette, h: str) -> ui.Color {
+    if h == "claude" { return p.primary }
+    if h == "codex" { return p.success }
+    if h == "opencode" { return p.secondary }
+    if h == "antigravity" { return p.accent }
+    p.muted
+}
