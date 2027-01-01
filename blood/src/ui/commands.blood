@@ -50,7 +50,7 @@ pub fn commands() -> Vec<Command> {
         cmd("f", "Filter sessions", .Global, false),
         cmd("r", "Refresh the index", .Global, false),
         cmd("T", "Light / dark theme", .Global, false),
-        cmd("S", "Show / hide subagent sessions", .Global, false),
+        cmd("S", "Search depth: shallow/deep", .Global, false),
         cmd("q · ⌘Q", "Quit", .Global, true),
         cmd("j · k", "Next / previous session", .Sessions, true),
         cmd("l · enter", "Open transcript", .Sessions, true),
@@ -67,6 +67,7 @@ pub fn commands() -> Vec<Command> {
         cmd("h", "Back", .Transcript, false),
         cmd("↑ · ↓", "Navigate results", .Search, true),
         cmd("enter", "Open result", .Search, true),
+        cmd("tab", "Search depth: shallow/deep", .Search, true),
         cmd("esc", "Close search", .Search, true),
         cmd("esc · ?", "Close help", .Help, true),
     ]

@@ -124,7 +124,7 @@ fn Store.run_retrying(mut st: Store, mut s: State, r: Req) needs { std.sys.Fs, s
 /// One request against an open cache.
 pub fn run(mut ix: threadhop.index.Index, mut s: State, r: Req) needs { std.sys.Fs } fails { bsqlite.Error } {
     match r {
-        .Sessions => s.set_sessions(load_sessions_with(mut ix, s.show_subagents)?),
+        .Sessions => s.set_sessions(load_sessions_with(mut ix, s.deep)?),
         .Turns { session } => s.set_turns(session, load_turns(mut ix, session)?),
         .Events { session, turn } => s.set_events(session, turn, load_events(mut ix, session, turn)?),
         .Search { query } => {
@@ -132,7 +132,7 @@ pub fn run(mut ix: threadhop.index.Index, mut s: State, r: Req) needs { std.sys.
             if words.is_empty() {
                 s.status = "Search needs letters or digits"
             } else {
-                s.set_hits(query, search_with(mut ix, query, s.show_subagents)?)
+                s.set_hits(query, search_with(mut ix, query, s.deep)?)
             }
         }
         .Copy { .. } | .Refresh => (),
@@ -199,7 +199,7 @@ pub fn search(mut ix: threadhop.index.Index, query: str) -> Vec<HitRow> needs { 
 pub fn search_with(mut ix: threadhop.index.Index, query: str, children: bool) -> Vec<HitRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let (words, phrases) = threadhop.tools.find.parse_query(query)
     if words.is_empty() { return [] }
-    let f = threadhop.index.EventFilter { kinds: ["prompt", "reply", "thinking", "tool_call", "tool_result"], subagents: children }
+    let f = threadhop.index.EventFilter { kinds: ["prompt", "reply", "thinking", "tool_call", "tool_result"], deep: children }
     let ids = threadhop.tools.find.rank(mut ix, words.view_of(), phrases.view_of(), f, HIT_CAP)?
     let shorts: Map<str, str> = Map.new()
     let out: Vec<HitRow> = []
@@ -220,6 +220,7 @@ pub fn search_with(mut ix: threadhop.index.Index, query: str, children: bool) ->
             ts: e.ts.clone(),
             project: threadhop.adapters.basename(h.cwd),
             snippet: threadhop.render.snippet(source, words.view_of(), 160),
+            parent: if h.parent.is_empty() { "" } else { ix.short_id(h.parent)? },
         })
     }
     out

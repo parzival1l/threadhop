@@ -252,6 +252,20 @@ test "typing in the open search modal searches as you type" {
     assert s.pending.is_empty()
 }
 
+test "search depth toggles between shallow and deep and reruns an open search" {
+    let s = loaded()
+    assert !s.deep && s.depth() == "shallow"
+    s.toggle_depth()
+    assert s.deep && s.status == "Search depth: deep"
+    assert s.take_pending() == [Req.Sessions]
+    s.open_search()
+    s.set_hits("login", [hit("aaaaaaaa-1", 4, 1)])
+    let _ = s.take_pending()
+    s.toggle_depth()
+    assert s.status == "Search depth: shallow"
+    assert s.take_pending() == [Req.Sessions, Req.Search { query: "login" }]
+}
+
 test "brackets step the turn from any pane" {
     let s = loaded()
     s.focus = .Events
@@ -475,6 +489,9 @@ test "command-line options" {
     let s2 = State {}
     apply_opts(mut s2, o2)
     assert s2.light && !s2.outline_open && s2.help_open
+    let s3 = State {}
+    apply_opts(mut s3, parse_args(["--deep"]))
+    assert s3.deep
     assert !parse_args(["--size", "big"]).error.is_empty()
     assert !parse_args(["--bogus"]).error.is_empty()
     assert !parse_args(["--search"]).error.is_empty()
