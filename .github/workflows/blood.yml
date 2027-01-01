@@ -5,7 +5,7 @@ name: Blood
 # over synthetic history for all four harnesses. See blood/AGENTS.md.
 #
 # `blood` runs on the pinned toolchain (BLOOD_VERSION, matching
-# blood/package.blood) and is the required job. `blood-latest` runs the
+# blood/workspace.blood) and is the required job. `blood-latest` runs the
 # same checks on the newest Blood release, after relocking deps and
 # applying `blood rewrite` to it; it is continue-on-error, so a new Blood
 # release that breaks the package warns without blocking.
@@ -36,8 +36,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang, lld and jq
-        run: sudo apt-get update -q && sudo apt-get install -y -q clang lld jq
+      - name: Install clang 19, lld and jq
+        # The desktop UI's headless tests compile C that needs clang 19+.
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q clang-19 lld-19 jq
+          echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
 
       - name: Cache the Blood toolchain
         uses: actions/cache@v4
@@ -77,8 +81,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang, lld and jq
-        run: sudo apt-get update -q && sudo apt-get install -y -q clang lld jq
+      - name: Install clang 19, lld and jq
+        # The desktop UI's headless tests compile C that needs clang 19+.
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q clang-19 lld-19 jq
+          echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
 
       - name: Resolve the latest Blood release
         env:
@@ -89,7 +97,7 @@ jobs:
             https://api.github.com/repos/anomalyco/blood/releases/latest | jq -r .tag_name)
           case "$tag" in v[0-9]*) ;; *) echo "unexpected latest tag: $tag" >&2; exit 1 ;; esac
           echo "BLOOD_LATEST=${tag#v}" >> "$GITHUB_ENV"
-          echo "Latest Blood release: ${tag#v} (pinned: $(grep -o 'toolchain: "[^"]*"' package.blood))"
+          echo "Latest Blood release: ${tag#v} (pinned: $(grep -o 'toolchain: "[^"]*"' workspace.blood))"
 
       - name: Cache the Blood toolchain
         uses: actions/cache@v4
