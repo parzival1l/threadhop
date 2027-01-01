@@ -9,13 +9,13 @@ python3 blood/bench/gen_history.py --home /tmp/th-home --events 300000 --golden
 python3 blood/bench/check_gen.py --home /tmp/th-home --golden-ref blood/bench/golden.json
 ```
 
-- `--events N`: main-agent events (prompt, thinking, reply, tool_call, tool_result), split evenly across `--harness` (default `claude,codex,opencode,antigravity`). Decoys (subagents, sidechains, injected context, backups, `transcript.jsonl`, chunks) are written on top.
+- `--events N`: main-agent events (prompt, thinking, reply, tool_call, tool_result), split evenly across `--harness` (default `claude,codex,opencode,antigravity`). Subagent sessions and decoys (sidechains, injected context, backups, `transcript.jsonl`, chunks) are written on top.
 - `--seed S` (default 1) makes the output byte-identical between runs. `--end ISO` (default `2026-12-31T00:00:00Z`) is the newest timestamp; history spans the 90 days before it.
 - 300,000 events take about 16 s and write about 300 MB of sources plus about 130 MB of decoys.
 - `<home>/manifest.json` holds the per-harness counts that `check_gen.py` compares against.
 - The generator replaces only the harness directories it writes inside `--home`, and it refuses your real home directory.
 
-Layout written: `~/.claude/projects/<slug>/<uuid>.jsonl` (with `subagents/` and `agent-*.jsonl` decoys), `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, `~/.local/share/opencode/opencode.db` (the release layout: v1 `session`/`message`/`part` tables) and `opencode-next.db` (the v2 pre-release layout, about a fifth of the sessions), both WAL with the newest sessions in uncheckpointed frames, and `~/.gemini/antigravity{,-cli,-backup}/` (brain transcripts, chunks, `conversation_summaries.db`, annotations, artifacts). The formats follow the format research and the history real CLIs wrote (`tests/fixtures/real/`).
+Layout written: `~/.claude/projects/<slug>/<uuid>.jsonl` (with `subagents/` and `agent-*.jsonl` child sessions), `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, `~/.local/share/opencode/opencode.db` (the release layout: v1 `session`/`message`/`part` tables) and `opencode-next.db` (the v2 pre-release layout, about a fifth of the sessions), both WAL with the newest sessions in uncheckpointed frames, and `~/.gemini/antigravity{,-cli,-backup}/` (brain transcripts, chunks, `conversation_summaries.db`, annotations, artifacts). The formats follow the format research and the history real CLIs wrote (`tests/fixtures/real/`).
 
 ## Golden facts
 
@@ -28,7 +28,9 @@ Layout written: `~/.claude/projects/<slug>/<uuid>.jsonl` (with `subagents/` and 
 | `shared_terms[]` | A term with exactly one hit in each harness |
 | `edited_paths[]` | `path` (filter with the `match` substring) named by exactly `k` tool calls, listed in `calls` |
 | `fail_then_pass[]` | The same `command` fails (`is_error` true) and then passes in one turn; `error_signal` says how each harness encodes the failure |
-| `absent_terms[]` | Terms written only into content ThreadHop must skip (`where` names it); `find` must return nothing |
+| `absent_terms[]` | Terms written only into content ThreadHop must skip (`where` names it); `find` must return nothing, also with `include_subagents=true` |
+| `child_sessions[]` | Subagent sessions: `harness`, `id`, `parent`, `parent_turn` (the turn whose tool call spawned it), `where`, and per turn the expected event kinds |
+| `subagent_terms[]` | A term only in a child session's event (`session`, `turn`, `event`, `kind`): hidden from `find` by default, found with `include_subagents=true` |
 
 Turn and event numbers follow SPEC addresses: e1 is the prompt, and each assistant step contributes thinking, reply, tool_call and tool_result in that order.
 
@@ -38,7 +40,7 @@ Turn and event numbers follow SPEC addresses: e1 is the prompt, and each assista
 cd blood && python3 bench/golden_e2e.py        # builds target/threadhop (release) when missing
 ```
 
-Generates a small golden HOME (2,000 events by default, `--events N` for more) and checks every fact above through MCP `tools/call` against the server binary, with HOME, XDG_CACHE_HOME and XDG_DATA_HOME inside a temp dir: each term at its exact address and kind, shared terms once per harness, edited paths through `find path=… tool=<edit tool>` and in the outline, fail-then-pass through `read … tool=<shell tool>` and `✗→✓` in the outline, absent terms with no hits, and each golden session's harness, cwd, turn count and per-turn event kinds. It also checks that the generated `golden.json` still equals the committed one. Exits 1 on any failed fact.
+Generates a small golden HOME (2,000 events by default, `--events N` for more) and checks every fact above through MCP `tools/call` against the server binary, with HOME, XDG_CACHE_HOME and XDG_DATA_HOME inside a temp dir: each term at its exact address and kind, shared terms once per harness, edited paths through `find path=… tool=<edit tool>` and in the outline, fail-then-pass through `read … tool=<shell tool>` and `✗→✓` in the outline, absent terms with no hits, subagent terms only with `include_subagents`, each child session's parent link in `outline`, tool-result terms only with `kind=[tool_result]`, and each golden session's harness, cwd, turn count and per-turn event kinds. It also checks that the generated `golden.json` still equals the committed one. Exits 1 on any failed fact.
 
 ## Benchmark
 
