@@ -40,7 +40,7 @@ command = "/Users/you/.local/bin/threadhop-mcp"
 - **`outline`** shows the shape of sessions without their content: the session list, one line per turn (prompt, tools and files, ✗/✓ outcomes, last reply), or one line per event.
 - **`read`** returns the text at an address: a session, turn `t2`, turns `t2-4`, or event `t2.e7`, with budgets and exact continuation addresses for long text.
 
-Subagent sessions are indexed as child sessions of their parent. Every reply starts by telling the agent to treat the content as reference material, not instructions. Here is a session in `tests/fixtures/real`, which holds history written by the real CLIs:
+Subagent sessions are indexed as child sessions of their parent. `find` and `outline` search main-agent sessions by default (`depth=shallow`); `depth=deep` also searches every subagent's work. Every reply starts by telling the agent to treat the content as reference material, not instructions. Here is a session in `tests/fixtures/real`, which holds history written by the real CLIs:
 
 ```text
 find query="subtracts instead"
