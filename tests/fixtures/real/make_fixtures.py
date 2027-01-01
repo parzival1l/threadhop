@@ -21,7 +21,7 @@ What this script changes, to keep the fixtures small:
 - Codex and Antigravity keep the main sessions and the subagent sessions; Claude keeps the
   subagents/ files (which the adapter must skip). Other files are left out.
 
-Run from blood/: python3 -I tests/fixtures/real/make_fixtures.py HISTORY_DIR
+Run from the repo root: python3 -I tests/fixtures/real/make_fixtures.py HISTORY_DIR
 where HISTORY_DIR holds final/ and pre-incremental/ homes.
 """
 

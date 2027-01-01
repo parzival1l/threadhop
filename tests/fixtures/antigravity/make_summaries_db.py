@@ -2,7 +2,7 @@
 the Antigravity adapter. Schema from jlreyes/agent-history-skills data-model.md (observed on real
 installs), including the FTS5 table with `prefix=` that bsqlite cannot write.
 
-Run from blood/: python3 -I tests/fixtures/antigravity/make_summaries_db.py
+Run from the repo root: python3 -I tests/fixtures/antigravity/make_summaries_db.py
 """
 
 import os
