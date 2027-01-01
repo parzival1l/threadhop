@@ -15,7 +15,7 @@ python3 blood/bench/check_gen.py --home /tmp/th-home --golden-ref blood/bench/go
 - `<home>/manifest.json` holds the per-harness counts that `check_gen.py` compares against.
 - The generator replaces only the harness directories it writes inside `--home`, and it refuses your real home directory.
 
-Layout written: `~/.claude/projects/<slug>/<uuid>.jsonl` (with `subagents/` and `agent-*.jsonl` decoys), `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, `~/.local/share/opencode/opencode.db` (WAL, with the newest sessions in uncheckpointed frames), and `~/.gemini/antigravity{,-cli,-backup}/` (brain transcripts, chunks, `conversation_summaries.db`, annotations, artifacts). The formats follow the format research and the Claude fixtures.
+Layout written: `~/.claude/projects/<slug>/<uuid>.jsonl` (with `subagents/` and `agent-*.jsonl` decoys), `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, `~/.local/share/opencode/opencode.db` (the release layout: v1 `session`/`message`/`part` tables) and `opencode-next.db` (the v2 pre-release layout, about a fifth of the sessions), both WAL with the newest sessions in uncheckpointed frames, and `~/.gemini/antigravity{,-cli,-backup}/` (brain transcripts, chunks, `conversation_summaries.db`, annotations, artifacts). The formats follow the format research and the history real CLIs wrote (`tests/fixtures/real/`).
 
 ## Golden facts
 

@@ -5,8 +5,9 @@
 
 Checks, per harness present in <home>/manifest.json:
   - every JSONL line parses; Antigravity chunk files concatenate to their transcript
-  - SQLite schemas match the DDL in the format research (OpenCode dev @ 01ee7cf7,
-    Antigravity conversation_summaries), WAL mode, OpenCode WAL frames left uncheckpointed
+  - SQLite schemas match the upstream DDL (OpenCode v1.19.6 release tables in opencode.db, the
+    v2 tables of dev @ 01ee7cf7 in opencode-next.db, Antigravity conversation_summaries), WAL
+    mode, OpenCode WAL frames left uncheckpointed
   - sessions, turns and events by kind, as read back, equal the manifest counts
   - with golden.json: every term sits at exactly its manifest position and nowhere else,
     decoy terms are on disk but never in main-agent events, the golden path is named by
@@ -100,6 +101,8 @@ def read_claude(home):
         seen, last, call_ids = set(), None, set()  # last = (mid, kind) of the previous text event
         for rec in jsonl(p):
             t = rec.get("type")
+            # Only user/assistant records carry content; api-request*, cost-state, ai-title and the
+            # rest are ignored.
             if t not in ("user", "assistant") or rec.get("isSidechain") or rec.get("isMeta") or rec.get("agentId"):
                 continue
             check(rec.get("sessionId") == sid, f"{p}: sessionId {rec.get('sessionId')} != file name")
@@ -118,8 +121,12 @@ def read_claude(home):
                             text = c if isinstance(c, str) else "\n".join(x.get("text", "") for x in c)
                             r.add(Ev("tool_result", text, is_error=bool(b.get("is_error"))))
                     continue
+                # A task notification is written by Claude Code, not typed: never a prompt.
+                if rec.get("promptSource") == "system" or (rec.get("origin") or {}).get("kind") == "task-notification":
+                    check("<task-notification>" in str(content), f"{p}: system-originated user line without a task notification")
+                    continue
                 texts = [content] if isinstance(content, str) else [b.get("text", "") for b in content if b.get("type") == "text"]
-                text = strip_tag("\n\n".join(texts), "system-reminder").strip()
+                text = strip_tag(strip_tag("\n\n".join(texts), "system-reminder"), "task-notification").strip()
                 if text and not text.startswith("[Request interrupted"):
                     r.add(Ev("prompt", text))
                 continue
@@ -233,13 +240,86 @@ def columns(conn, table):
     return [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
 
 
+# v1 (releases through 1.19.6): packages/core/src/session/sql.ts @ v1.19.6.
+OC_V1_COLUMNS = {
+    "session": ["id", "project_id", "workspace_id", "parent_id", "slug", "directory", "path", "title", "version", "share_url",
+                "summary_additions", "summary_deletions", "summary_files", "summary_diffs", "metadata", "cost", "tokens_input",
+                "tokens_output", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write", "revert", "permission", "agent",
+                "model", "time_created", "time_updated", "time_compacting", "time_archived"],
+    "message": ["id", "session_id", "time_created", "time_updated", "data"],
+    "part": ["id", "message_id", "session_id", "time_created", "time_updated", "data"],
+    "session_message": ["id", "session_id", "type", "seq", "time_created", "time_updated", "data"],
+}
+
+
+def index_on(conn, table, cols):
+    return any([c[2] for c in conn.execute(f"PRAGMA index_info('{ix[1]}')")] == cols for ix in conn.execute(f"PRAGMA index_list({table})"))
+
+
+def oc_tool(r, name, st, is_error, text):
+    inp = st["input"] if isinstance(st["input"], dict) else {}
+    paths = [inp[k] for k in ("filePath", "path") if inp.get(k)] + words_with_slash(inp.get("command", ""))
+    r.add(Ev("tool_call", name + " " + json.dumps(st["input"], ensure_ascii=False), paths))
+    if st["status"] in ("completed", "error"):
+        r.add(Ev("tool_result", text, is_error=is_error))
+
+
 def read_opencode(home):
     r = Reader()
-    path = os.path.join(home, ".local", "share", "opencode", "opencode.db")
-    conn = ro(path)
-    if conn.execute("SELECT count(*) FROM session_v2").fetchone()[0]:
-        check(os.path.exists(path + "-wal") and os.path.getsize(path + "-wal") > 0, "opencode.db-wal is missing or empty (expected uncheckpointed frames)")
-    check(conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal", "opencode.db is not in WAL mode")
+    d = os.path.join(home, ".local", "share", "opencode")
+    dbs = sorted(glob.glob(os.path.join(d, "opencode*.db")))
+    check(os.path.join(d, "opencode.db") in dbs, "opencode.db is missing")
+    for path in dbs:
+        conn = ro(path)
+        check(conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal", f"{path} is not in WAL mode")
+        check(os.path.exists(path + "-wal") and os.path.getsize(path + "-wal") > 0, f"{path}-wal is missing or empty (expected uncheckpointed frames)")
+        tables = {t for (t,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "session_v2" in tables:
+            read_opencode_v2(conn, r)
+        else:
+            read_opencode_v1(conn, r, path)
+        conn.close()
+    return r
+
+
+def read_opencode_v1(conn, r, path):
+    for t, cols in OC_V1_COLUMNS.items():
+        check(columns(conn, t) == cols, f"{path}: {t} columns {columns(conn, t)} != {cols}")
+    check(conn.execute("SELECT count(*) FROM session_message").fetchone()[0] == 0, f"{path}: session_message is not empty in a release DB")
+    check(index_on(conn, "message", ["session_id", "time_created", "id"]), f"{path}: no message (session_id, time_created, id) index")
+    check(index_on(conn, "part", ["message_id", "id"]), f"{path}: no part (message_id, id) index")
+    parts = {}
+    for mid, data in conn.execute("SELECT message_id, data FROM part ORDER BY message_id, id"):
+        pd = json.loads(data)
+        check(not {"id", "messageID", "sessionID"} & set(pd), f"{path}: part data repeats its ids")
+        parts.setdefault(mid, []).append(pd)
+    for (sid,) in conn.execute("SELECT id FROM session WHERE parent_id IS NULL ORDER BY id"):
+        r.start(sid)
+        for mid, data in conn.execute("SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created, id", (sid,)):
+            d = json.loads(data)
+            if d["role"] == "user":
+                texts = [p["text"] for p in parts.get(mid, []) if p["type"] == "text" and not p.get("synthetic") and not p.get("ignored")]
+                text = strip_tag("\n\n".join(texts), "system-reminder").strip()
+                if text:
+                    r.add(Ev("prompt", text))
+                continue
+            check(d["role"] == "assistant", f"{path}: message {mid} role {d['role']}")
+            if d.get("summary") is True:
+                continue  # a compaction summary
+            for pd in parts.get(mid, []):
+                if pd["type"] == "reasoning":
+                    r.add(Ev("thinking", pd["text"]))
+                elif pd["type"] == "text" and not pd.get("synthetic"):
+                    r.add(Ev("reply", pd["text"]))
+                elif pd["type"] == "tool":
+                    st = pd["state"]
+                    check(st["status"] in ("pending", "running", "completed", "error"), f"{path}: tool status {st['status']}")
+                    exit_code = (st.get("metadata") or {}).get("exit") or 0
+                    text = st.get("output", "") if st["status"] == "completed" else st.get("error", "")
+                    oc_tool(r, pd["tool"], st, st["status"] == "error" or exit_code != 0, text)
+
+
+def read_opencode_v2(conn, r):
     for t, cols in OC_COLUMNS.items():
         check(columns(conn, t) == cols, f"opencode {t} columns {columns(conn, t)} != {cols}")
     v2 = columns(conn, "session_v2")
@@ -274,15 +354,9 @@ def read_opencode(home):
                         r.add(Ev("reply", pd["text"]))
                     else:
                         st = pd["state"]
-                        inp = st["input"] if isinstance(st["input"], dict) else {}
-                        paths = [inp[k] for k in ("filePath", "path") if inp.get(k)] + words_with_slash(inp.get("command", ""))
-                        r.add(Ev("tool_call", pd["name"] + " " + json.dumps(st["input"], ensure_ascii=False), paths))
                         if st["status"] in ("completed", "error"):
                             check(st.get("content") or st["status"] == "error", f"opencode {mid}: completed tool without content")
-                            text = "\n".join(c.get("text", "") for c in st.get("content") or [])
-                            r.add(Ev("tool_result", text, is_error=st["status"] == "error"))
-    conn.close()
-    return r
+                        oc_tool(r, pd["name"], st, st["status"] == "error", "\n".join(c.get("text", "") for c in st.get("content") or []))
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +450,8 @@ def read_antigravity(home):
                 check(bool(pending), f"{cid}: GENERIC line without a pending tool call")
                 if pending:
                     pending.pop(0)
-                r.add(Ev("tool_result", ln.get("content", ""), is_error=ln["status"] == "ERROR" or bool(ln.get("error"))))
+                # agy 1.6.x marks a failed command only with a nonzero exit_code.
+                r.add(Ev("tool_result", ln.get("content", ""), is_error=ln["status"] == "ERROR" or bool(ln.get("error")) or bool(ln.get("exit_code"))))
             elif t in ("SYSTEM_MESSAGE", "CHECKPOINT"):
                 check(src in ("SYSTEM", "SYSTEM_SDK"), f"{cid}: {t} from {src}")
     return r
