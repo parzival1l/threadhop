@@ -6,9 +6,33 @@ namespace threadhop.ui
 // through `set_sessions`, `set_turns`, `set_events` and `set_hits`. Rows that arrive for a
 // selection the user has already left are dropped.
 
-/// The pane that has the keyboard. `Results` exists only while search results are open.
+/// The pane that has the keyboard. `Turns` is the turn navigator inside the transcript pane
+/// and exists only while it is shown; `Results` is the search modal, only while it is open.
 @derive(Copy, Eq, Show)
 pub enum Pane { Sessions, Turns, Events, Results }
+
+/// How recently a session was written, shown as the TUI's status icon: `◐` working (the last
+/// two minutes), `●` active (the last fifteen), `○` idle. The index does not know which agent
+/// processes run, so recency stands in for the TUI's `ps`/`lsof` check.
+@derive(Copy, Eq, Show)
+pub enum Activity { Working, Active, Idle }
+
+pub fn activity(updated_at: str, now_ns: i64) -> Activity {
+    if updated_at.is_empty() || now_ns == 0 { return .Idle }
+    let t = std.time.parse_rfc3339(updated_at) catch { std.Malformed { .. } => { return .Idle } }
+    let secs = (now_ns - t.ns) / 1_000_000_000
+    if secs < 120 { return .Working }
+    if secs < 900 { return .Active }
+    .Idle
+}
+
+pub fn Activity.icon(a: Activity) -> str {
+    match a {
+        .Working => "◐",
+        .Active => "●",
+        .Idle => "○",
+    }
+}
 
 /// One session in the list.
 pub struct SessionRow {
@@ -124,10 +148,21 @@ pub struct State {
     pub hits_for: str = ""
     pub hits: Vec<HitRow> = []
     pub sel_hit: u64 = 0
-    pub results_open: bool = false
+    /// The search modal is open.
+    pub search_open: bool = false
+    /// The `?` overlay is open.
+    pub help_open: bool = false
+    /// The turn navigator column is shown inside the transcript pane.
+    pub outline_open: bool = true
+    /// OpenCode light instead of dark.
+    pub light: bool = false
+    /// Room the native title bar takes at the top and, for the traffic lights, on the left
+    /// (macOS with a transparent title bar; 0 elsewhere and in full screen).
+    pub chrome_top: f32 = 0.0
+    pub chrome_left: f32 = 0.0
 
     pub focus: Pane = .Sessions
-    /// The pane to return to when the results close.
+    /// The pane to return to when the search modal closes.
     pub back: Pane = .Sessions
     pub jump: Option<Jump> = .None
     /// One line for the status bar: the last copy, error or count.
@@ -343,29 +378,75 @@ pub fn State.move_end(mut s: State, last: bool) {
 }
 
 pub fn State.focus_pane(mut s: State, p: Pane) {
-    if p == .Results && !s.results_open { return }
+    if p == .Results && !s.search_open { return }
+    if p == .Turns && !s.outline_open { s.focus = .Events; return }
     s.focus = p
 }
 
-/// Tab order: sessions, turns, events, then the results when open.
+/// Tab order: sessions, the turn navigator when shown, the transcript. The search modal keeps
+/// the keyboard while open, so it is not in the order.
 pub fn State.focus_next(mut s: State, back: bool) {
-    let order: Vec<Pane> = [.Sessions, .Turns, .Events]
-    if s.results_open { order.push(.Results) }
+    if s.focus == .Results { return }
+    let order: Vec<Pane> = [.Sessions]
+    if s.outline_open { order.push(.Turns) }
+    order.push(.Events)
     let at: u64 = 0
     for i in 0..order.len() { if order[i] == s.focus { at = i } }
     let n = order.len()
     s.focus = order[if back { (at + n - 1) % n } else { (at + 1) % n }]
 }
 
-/// Left and right move between the three columns; the results close on the way.
+/// Left and right move between the session list, the turn navigator and the transcript.
 pub fn State.focus_side(mut s: State, right: bool) {
     let p: Pane = match s.focus {
-        .Sessions => if right { .Turns } else { .Sessions },
+        .Sessions => if !right { .Sessions } else if s.outline_open { .Turns } else { .Events },
         .Turns => if right { .Events } else { .Sessions },
-        .Events => if right { .Events } else { .Turns },
-        .Results => s.back,
+        .Events => if right { .Events } else if s.outline_open { .Turns } else { .Sessions },
+        .Results => .Results,
     }
     s.focus = p
+}
+
+/// Shows or hides the turn navigator; hiding it moves its focus to the transcript.
+pub fn State.toggle_outline(mut s: State) {
+    s.outline_open = !s.outline_open
+    if !s.outline_open && s.focus == .Turns { s.focus = .Events }
+}
+
+/// Moves to the previous (`delta` < 0) or next turn from anywhere.
+pub fn State.step_turn(mut s: State, delta: i64) { s.select_turn(step(s.sel_turn, s.turns.len(), delta)) }
+
+/// The command scope the footer describes.
+pub fn State.scope(s: State) -> Scope {
+    if s.help_open { return .Help }
+    match s.focus {
+        .Sessions => .Sessions,
+        .Turns => .Turns,
+        .Events => .Transcript,
+        .Results => .Search,
+    }
+}
+
+pub fn State.open_help(mut s: State) { s.help_open = true }
+
+pub fn State.close_help(mut s: State) { s.help_open = false }
+
+/// Opens the search modal over the panes with the last query and hits.
+pub fn State.open_search(mut s: State) {
+    if !s.search_open && s.focus != .Results { s.back = s.focus }
+    s.search_open = true
+    s.help_open = false
+    s.focus = .Results
+}
+
+/// A new query in the search field: searched as typed while the modal is open.
+pub fn State.set_query(mut s: State, q: str) {
+    s.query = q.clone()
+    if !s.search_open { return }
+    let t = q.trim()
+    if t.is_empty() { s.hits = []; s.hits_for = ""; s.sel_hit = 0; return }
+    let (words, _) = threadhop.tools.find.parse_query(t)
+    if !words.is_empty() { s.pending.push(.Search { query: t }) }
 }
 
 pub fn State.copy_address(mut s: State) {
@@ -376,13 +457,13 @@ pub fn State.copy_address(mut s: State) {
 
 pub fn State.run_search(mut s: State) {
     let q = s.query.trim()
-    if q.is_empty() { s.close_results(); return }
+    if q.is_empty() { return }
     s.pending.push(.Search { query: q })
 }
 
-pub fn State.close_results(mut s: State) {
+pub fn State.close_search(mut s: State) {
     if s.focus == .Results { s.focus = s.back }
-    s.results_open = false
+    s.search_open = false
 }
 
 /// Opens the selected hit: selects its session (clearing a filter that hides it), then its
@@ -390,7 +471,7 @@ pub fn State.close_results(mut s: State) {
 pub fn State.open_hit(mut s: State) {
     if s.sel_hit >= s.hits.len() { return }
     let h = s.hits[s.sel_hit].clone()
-    s.results_open = false
+    s.search_open = false
     s.focus = .Events
     s.jump = .Some(Jump { session: h.session.clone(), turn: h.turn, n: h.n })
     s.goto_session(h.session)
@@ -504,14 +585,12 @@ pub fn State.set_events(mut s: State, session: str, turn: u64, move rows: Vec<Ev
     if s.jump is .Some(j) && j.session == session && j.turn == turn { s.land_event() }
 }
 
-/// Search hits for `query`, best first. Opens the results pane.
+/// Search hits for `query`, best first. Opens the search modal.
 pub fn State.set_hits(mut s: State, query: str, move rows: Vec<HitRow>) {
     s.hits_for = query.clone()
     s.hits = move rows
     s.sel_hit = 0
-    if !s.results_open && s.focus != .Results { s.back = s.focus }
-    s.results_open = true
-    s.focus = .Results
+    s.open_search()
     let n = s.hits.len()
     s.status = if n == 0 { "No hits for \"${query}\"" } else { "${n} ${if n == 1 { "hit" } else { "hits" }} for \"${query}\"" }
 }
