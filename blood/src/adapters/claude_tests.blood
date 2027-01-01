@@ -22,9 +22,9 @@ test "fixture: kinds, merge markers and skips" {
     provide { std.sys.Host } {
         let b = read_all(FIXTURE, "")?
         assert kinds(b) == "prompt thinking reply tool_call tool_result reply reply+ tool_call tool_result tool_call tool_result tool_call tool_result reply prompt reply prompt reply"
-        // The malformed line and the unknown record type; sidechain, agent, meta, summary,
+        // The malformed line only; the unknown record type, sidechain, agent, meta, summary,
         // snapshot, interrupt and the duplicate uuid are not counted.
-        assert b.skipped == 2
+        assert b.skipped == 1
         assert b.cursor == std.sys.Fs.stat(FIXTURE)?.len
         assert !b.more
         for e in b.events {
@@ -185,6 +185,47 @@ test "tool_result user lines are never prompts" {
         assert b.events[1].text == "legacy output"
         assert b.events[2].text == "real question"
         assert b.events[3].text == "[attachment]"
+    }
+}
+
+test "system-originated user lines and non-content records add nothing and skip nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("abcdef12.jsonl")?
+        let lines: Vec<str> = [
+            r#"{"type":"user","uuid":"u1","promptSource":"sdk","message":{"role":"user","content":"first"}}"#,
+            r#"{"type":"api-request","uuid":"x1","request":{}}"#,
+            r#"{"type":"cost-state","costUSD":0}"#,
+            r#"{"type":"ai-title","aiTitle":"Generated title","sessionId":"s"}"#,
+            r#"{"type":"assistant","uuid":"a1","message":{"id":"m1","content":[{"type":"text","text":"ok"}]}}"#,
+            // Claude Code 2.1.358: the async subagent's notification.
+            r#"{"type":"user","uuid":"u2","origin":{"kind":"task-notification"},"promptSource":"system","turnOrigin":"task_notification","message":{"role":"user","content":"<task-notification>\n<result>NOTIFIED</result>\n</task-notification>"}}"#,
+            // Older lines: only the block itself, or only one of the markers.
+            r#"{"type":"user","uuid":"u3","message":{"role":"user","content":"<task-notification><result>NOTIFIED</result></task-notification>"}}"#,
+            r#"{"type":"user","uuid":"u4","turnOrigin":"task_notification","message":{"role":"user","content":"NOTIFIED again"}}"#,
+            r#"{"type":"assistant","uuid":"a2","message":{"id":"m2","content":[{"type":"text","text":"Done."}]}}"#,
+            r#"{"type":"some-future-record","uuid":"x2"}"#,
+            r#"{"type":"custom-title","customTitle":"My name"}"#,
+            r#"{"type":"ai-title","aiTitle":"Later generated title"}"#,
+            r#"{"type":"user","uuid":"u5","message":{"role":"user","content":"second"}}"#,
+            r#"{"type":"user","uuid":"u6","message":"#,
+        ]
+        std.sys.write_text(path, "${std.text.join(lines, "\n")}\n")?
+        let b = read_all(path, "")?
+        assert kinds(b) == "prompt reply reply prompt"
+        for e in b.events { assert !e.text.contains("NOTIFIED") }
+        // Only the malformed last line.
+        assert b.skipped == 1
+        // A custom title wins over generated ones, also across reads.
+        assert b.sessions[0].title == "My name"
+        std.sys.write_text(path, "${std.text.join(lines, "\n")}\n{\"type\":\"ai-title\",\"aiTitle\":\"Newest\"}\n")?
+        let size = std.sys.Fs.stat(path)?.len
+        let next = read(threadhop.adapters.Source { path: path.clone(), size, cursor: b.cursor, state: b.state.clone() })?
+        assert next.sessions[0].title == ""
+        // Without a custom title, the latest generated title is used.
+        std.sys.write_text(path, "${lines[0]}\n${lines[3]}\n")?
+        assert read_all(path, "")?.sessions[0].title == "Generated title"
     }
 }
 

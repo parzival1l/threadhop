@@ -8,16 +8,25 @@ namespace threadhop.adapters.claude
 // - User lines with `toolUseResult` or `tool_result` blocks are tool results, not prompts.
 // - `isSidechain`, `agentId` and `isMeta` lines and `agent-*.jsonl` / `subagents/` files
 //   are skipped. Repeated `uuid` lines are skipped.
+// - User lines the harness wrote itself never become prompts: `promptSource: "system"`,
+//   `origin.kind: "task-notification"` or `turnOrigin: "task_notification"` (an async
+//   subagent's `<task-notification>`), and `<task-notification>` blocks in older lines.
+// - Only `user` and `assistant` records carry content. `custom-title` (`/rename`) titles the
+//   session; `ai-title` and `summary` title it until a custom title appears. Every other record
+//   type is ignored without counting it, because Claude Code adds new ones often (2.1.x:
+//   system, file-history-snapshot, file-history-delta, queue-operation, progress, attachment,
+//   last-prompt, agent-name, pr-link, mode, permission-mode, cost-state, atis-latch,
+//   tools-used, call-started, api-request, api-request-blob, api-request-route,
+//   api-request-shape, bridge-session, session-owner, derived-from, history-suppression,
+//   data-flow-records, data-flow-incomplete, artifact-autoreact-ledger,
+//   artifact-comment-monitor). Only malformed lines count as skipped.
 // - Harness chrome (`<system-reminder>`, `<bash-*>`, `<local-command-*>`, slash-command
 //   markup, skill-load banners, interrupt markers) is removed from prompts.
 // The session ID is the file name without `.jsonl`.
 
 
-/// Record types that carry nothing ThreadHop shows. They are ignored, not counted as skipped.
-const IGNORED_TYPES: [str; 8] = ["system", "file-history-snapshot", "queue-operation", "progress", "attachment", "last-prompt", "agent-name", "pr-link"]
-
 /// Tags whose whole block is harness chrome in user text.
-const CHROME_TAGS: [str; 7] = ["system-reminder", "bash-input", "bash-stdout", "bash-stderr", "local-command-caveat", "local-command-stdout", "local-command-stderr"]
+const CHROME_TAGS: [str; 8] = ["system-reminder", "bash-input", "bash-stdout", "bash-stderr", "local-command-caveat", "local-command-stdout", "local-command-stderr", "task-notification"]
 
 pub fn discover(root: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
@@ -47,17 +56,19 @@ struct State {
     kind: str
     /// `uuid` of the last user/assistant line handled.
     uuid: str
+    /// A `custom-title` was seen: generated titles no longer replace it.
+    custom: bool = false
 }
 
 fn State.decode(s: str) -> State {
     let parts = s.split("\t")
-    if parts.len() == 4 && parts[0] == "c1" {
-        return State { mid: parts[1].clone(), kind: parts[2].clone(), uuid: parts[3].clone() }
+    if parts.len() >= 4 && parts[0] == "c1" {
+        return State { mid: parts[1].clone(), kind: parts[2].clone(), uuid: parts[3].clone(), custom: parts.len() > 4 && parts[4] == "1" }
     }
     State { mid: "", kind: "", uuid: "" }
 }
 
-fn State.encode(st: State) -> str { "c1\t${st.mid}\t${st.kind}\t${st.uuid}" }
+fn State.encode(st: State) -> str { "c1\t${st.mid}\t${st.kind}\t${st.uuid}\t${if st.custom { "1" } else { "0" }}" }
 
 pub fn read(src: threadhop.adapters.Source) -> threadhop.adapters.Batch needs { std.sys.Fs } fails { std.sys.IoError } {
     let lines = threadhop.adapters.read_lines(src.path, src.cursor, src.size)?
@@ -119,20 +130,18 @@ fn handle_line(line: [u8], sid: str, mut st: State, mut meta: threadhop.adapters
     if c.kind()? != .Object { return .None }
     let ty = str_field(c, "type")?
     let none: Vec<threadhop.adapters.NewEvent> = []
-    if ty == "summary" {
-        let t = str_field(c, "summary")?
-        if !t.is_empty() { meta.title = t }
-        return .Some(none)
-    }
     if ty == "custom-title" {
         let t = str_field(c, "customTitle")?
-        if !t.is_empty() { meta.title = t }
+        if !t.is_empty() { meta.title = t; st.custom = true }
         return .Some(none)
     }
-    if ty != "user" && ty != "assistant" {
-        for t in IGNORED_TYPES { if ty == t { return .Some(none) } }
-        return .None
+    if ty == "ai-title" || ty == "summary" {
+        let t = str_field(c, if ty == "ai-title" { "aiTitle" } else { "summary" })?
+        if !t.is_empty() && !st.custom { meta.title = t }
+        return .Some(none)
     }
+    // Any other record type carries nothing ThreadHop shows (see the list above).
+    if ty != "user" && ty != "assistant" { return .Some(none) }
     if bool_field(c, "isSidechain")? || bool_field(c, "isMeta")? || !str_field(c, "agentId")?.is_empty() {
         return .Some(none)
     }
@@ -202,12 +211,20 @@ fn user_events(c: std.json.Cursor, content: std.json.Cursor, sid: str, ts: str, 
         st.kind = "tool_result"
         return out
     }
+    if system_originated(c)? { return out }
     let text = clean_user_text(std.text.join(texts, "\n\n"))
     if text.is_empty() && attachment { text = "[attachment]" }
     if text.is_empty() || text.starts_with("[Request interrupted by user") { return out }
     out.push(threadhop.adapters.NewEvent { session: sid.clone(), kind: .Prompt, ts: ts.clone(), text })
     st.kind = "prompt"
     out
+}
+
+/// A user line the harness wrote itself, such as an async subagent's task notification.
+fn system_originated(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if str_field(c, "promptSource")? == "system" || str_field(c, "turnOrigin")? == "task_notification" { return true }
+    let .Some(o) = c.opt_field("origin")? else { return false }
+    o.kind()? == .Object && str_field(o, "kind")? == "task-notification"
 }
 
 /// A tool_result block's output: its string content, or its text blocks joined.
