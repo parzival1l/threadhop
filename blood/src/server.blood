@@ -143,7 +143,7 @@ fn run_with_retry(mut ix: threadhop.index.Index, name: str, args: str, ctx: thre
 }
 
 fn bad_args(tool: str, bad: std.json.Bad, fields: str) -> threadhop.render.Reply {
-    threadhop.render.error("${tool}: bad arguments: ${bad.format()}. Accepted: ${fields}.")
+    threadhop.render.error("${tool}: bad arguments: ${threadhop.model.clip(bad.format(), 2 * threadhop.render.ECHO_MAX)}. Accepted: ${fields}.")
 }
 
 pub fn dispatch(mut ix: threadhop.index.Index, name: str, args: str, ctx: threadhop.render.Ctx) -> threadhop.render.Reply needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -159,7 +159,7 @@ pub fn dispatch(mut ix: threadhop.index.Index, name: str, args: str, ctx: thread
         let a = std.json.decode<threadhop.tools.read.Args>(args) catch { bad => { return bad_args(name, bad, "address (required), include, tool, path, max_chars_per_event") } }
         return threadhop.tools.read.run(mut ix, a, ctx)?
     }
-    threadhop.render.error("unknown tool \"${name}\"; the tools are find, outline and read")
+    threadhop.render.error("unknown tool \"${threadhop.model.clip(name, threadhop.render.ECHO_MAX)}\"; the tools are find, outline and read")
 }
 
 fn tool(name: str, title: str, description: str, schema: std.json.Value) -> mcp.Tool fails { mcp.Error } {

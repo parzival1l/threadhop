@@ -27,7 +27,7 @@ pub struct Args {
     /// Only events this recent: 30m, 12h, 7d, 2w, or an ISO date.
     pub since: Option<str> = .None
     /// Hits to return, 1-50 (default 10).
-    pub limit: Option<i64> = .None
+    pub limit: Option<f64> = .None
 }
 
 pub const DESCRIPTION: str = """
@@ -164,7 +164,7 @@ pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) ->
     let query = (a.query ?? "").trim()
     let (words, phrases) = parse_query(query)
     if words.is_empty() && f.is_empty() {
-        if !query.is_empty() { return threadhop.render.error("find: query \"${query}\" has no words to search; give letters or digits, or use filters (session, project, harness, kind, tool, path, since)") }
+        if !query.is_empty() { return threadhop.render.error("find: query \"${threadhop.model.clip(query, threadhop.render.ECHO_MAX)}\" has no words to search; give letters or digits, or use filters (session, project, harness, kind, tool, path, since)") }
         return threadhop.render.error("find needs a query or at least one filter (session, project, harness, kind, tool, path, since)")
     }
     let hits = if words.is_empty() { ix.recent_hits(f, limit)? } else { ix.hits(rank(mut ix, words.view_of(), phrases.view_of(), f, limit)?.view_of())? }

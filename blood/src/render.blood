@@ -29,19 +29,32 @@ pub struct Reply {
     pub is_error: bool = false
 }
 
-pub fn error(message: str) -> Reply { Reply { text: message.clone(), is_error: true } }
+/// An error result, held to the budget like every other result.
+pub fn error(message: str) -> Reply { Reply { text: within_budget(message), is_error: true } }
+
+/// Most bytes of user input an error message repeats.
+pub const ECHO_MAX: u64 = 200
+
+/// `s` cut to `BUDGET` bytes on a character boundary.
+fn within_budget(s: str) -> str {
+    if s.len() <= BUDGET { return s.clone() }
+    s[0..s.floor_char_boundary(BUDGET)].clone()
+}
 
 /// An argument that cannot be clamped into shape, such as a malformed `since`.
 pub struct BadArg {
     pub message: str
 }
 
-/// `v` clamped into `lo..=hi`, or `def` when absent.
-pub fn clamp(v: Option<i64>, lo: u64, hi: u64, def: u64) -> u64 {
+/// `v` rounded down and clamped into `lo..=hi`, or `def` when absent. Any JSON number
+/// is accepted, however large or small, and integral floats like `5.0` count as integers.
+pub fn clamp(v: Option<f64>, lo: u64, hi: u64, def: u64) -> u64 {
     match v {
         .None => def,
         .Some(x) => {
-            if x < lo.to_i64() { lo } else if x > hi.to_i64() { hi } else { x.to_u64() }
+            if x.is_nan() { return def }
+            let f = x.floor()
+            if f < lo.to_f64() { lo } else if f > hi.to_f64() { hi } else { f.to_i64().to_u64() }
         }
     }
 }
@@ -109,18 +122,17 @@ pub fn notes_bytes(ctx: Ctx) -> u64 {
     n
 }
 
-/// The result text: the reference line when `content`, the body, the notes, then `last`.
-/// Never longer than `BUDGET` (a tool that overfilled its page is cut here as a last resort,
-/// which tests treat as a bug).
+/// The result text: the reference line when `content`, the body, the notes, then `last`,
+/// joined by newlines. Lines keep their own bytes, so an event whose text ends in a newline
+/// reads back exactly. Never longer than `BUDGET` (a tool that overfilled its page is cut
+/// here as a last resort, which tests treat as a bug).
 pub fn finish(content: bool, body: [str], ctx: Ctx, last: [str]) -> str {
-    let out: str = ""
-    if content { out.push(REFERENCE); out.push("\n") }
-    for l in body { out.push(l); out.push("\n") }
-    for l in ctx.notes { out.push(l); out.push("\n") }
-    for l in last { out.push(l); out.push("\n") }
-    while out.ends_with("\n") { out = out[0..out.len() - 1].clone() }
-    if out.len() > BUDGET { out = out[0..out.floor_char_boundary(BUDGET)].clone() }
-    out
+    let lines: Vec<str> = []
+    if content { lines.push(REFERENCE.clone()) }
+    for l in body { lines.push(l.clone()) }
+    for l in ctx.notes { lines.push(l.clone()) }
+    for l in last { lines.push(l.clone()) }
+    within_budget(std.text.join(lines, "\n"))
 }
 
 // ---------------------------------------------------------------------------
@@ -191,14 +203,15 @@ pub fn snippet(text: str, words: [str], width: u64) -> str {
 /// The ISO cutoff for `since`: `30m`, `12h`, `7d`, `2w` before now, or an ISO date or timestamp.
 pub fn parse_since(s: str, now_ns: i64) -> str fails { BadArg } {
     let t = s.trim()
-    let bad = BadArg { message: "since: expected an age like 30m, 12h, 7d or 2w, or an ISO date like 2026-03-01; got \"${t}\"" }
+    let bad = BadArg { message: "since: expected an age like 30m, 12h, 7d or 2w, or an ISO date like 2026-03-01; got \"${threadhop.model.clip(t, ECHO_MAX)}\"" }
     if t.is_empty() { fail bad }
     let unit = t.byte(t.len() - 1)
     let secs: i64 = if unit == 's' { 1 } else if unit == 'm' { 60 } else if unit == 'h' { 3600 } else if unit == 'd' { 86400 } else if unit == 'w' { 604800 } else { 0 }
     if secs > 0 && t.len() > 1 {
         let n = std.num.parse_u64(t[0..t.len() - 1].clone()) catch { _ => { fail bad } }
-        // Ages past 1970 clamp to it.
-        let span = if n.to_i64() > now_ns / 1_000_000_000 / secs { now_ns } else { n.to_i64() * secs * 1_000_000_000 }
+        // Ages past 1970 clamp to it (compared unsigned: `n` may not fit in an i64).
+        let max_units = if now_ns <= 0 { 0 } else { (now_ns / 1_000_000_000 / secs).to_u64() }
+        let span = if n > max_units { now_ns } else { n.to_i64() * secs * 1_000_000_000 }
         return std.time.format_rfc3339(std.time.Timestamp { ns: now_ns - span })
     }
     if t.len() == 10 {

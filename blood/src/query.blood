@@ -96,6 +96,7 @@ pub fn Index.session_label(mut ix: Index, s: threadhop.model.Session) -> str nee
 /// The session a prefix names. Fails with the nearest session when none matches and with
 /// the matching sessions when several do (an exact ID always wins).
 pub fn Index.resolve_session(mut ix: Index, prefix: str) -> threadhop.model.Session needs { std.sys.Fs } fails { bsqlite.Error, threadhop.model.AddressError } {
+    let shown_prefix = threadhop.model.clip(prefix, threadhop.render.ECHO_MAX)
     let rs = ix.db.query_params(
         "SELECT ${SESSION_COLUMNS} FROM sessions WHERE substr(id, 1, ?) = ? ORDER BY updated_at DESC, id LIMIT 11",
         [int(prefix.len()), text(prefix)],
@@ -104,7 +105,7 @@ pub fn Index.resolve_session(mut ix: Index, prefix: str) -> threadhop.model.Sess
     for r in 0..rs.len() { if cell_str(rs, r, 0) == prefix { return session_row(rs, r) } }
     if rs.len() == 0 {
         let all = ix.db.query("SELECT ${SESSION_COLUMNS} FROM sessions ORDER BY updated_at DESC, id")?
-        if all.len() == 0 { fail threadhop.model.AddressError { message: "unknown session \"${prefix}\": no sessions are indexed yet" } }
+        if all.len() == 0 { fail threadhop.model.AddressError { message: "unknown session \"${shown_prefix}\": no sessions are indexed yet" } }
         let best: u64 = 0
         let best_len: u64 = 0
         for r in 0..all.len() {
@@ -112,9 +113,9 @@ pub fn Index.resolve_session(mut ix: Index, prefix: str) -> threadhop.model.Sess
             if l > best_len { best = r; best_len = l }
         }
         let label = ix.session_label(session_row(all, best))?
-        fail threadhop.model.AddressError { message: "unknown session \"${prefix}\"; nearest: ${label}. List sessions with outline." }
+        fail threadhop.model.AddressError { message: "unknown session \"${shown_prefix}\"; nearest: ${label}. List sessions with outline." }
     }
-    let lines: Vec<str> = ["session prefix \"${prefix}\" matches more than one session; use one of these addresses:"]
+    let lines: Vec<str> = ["session prefix \"${shown_prefix}\" matches more than one session; use one of these addresses:"]
     let shown = std.num.min(rs.len(), 10)
     for r in 0..shown { lines.push("  ${ix.session_label(session_row(rs, r))?}") }
     if rs.len() > shown { lines.push("  …and more") }

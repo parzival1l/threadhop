@@ -5,11 +5,11 @@ const NOW: i64 = 1780272000_000_000_000
 
 test "clamp keeps values in range and never rejects" {
     assert clamp(.None, 1, 50, 10) == 10
-    assert clamp(.Some(0), 1, 50, 10) == 1
-    assert clamp(.Some(-7), 1, 50, 10) == 1
-    assert clamp(.Some(51), 1, 50, 10) == 50
-    assert clamp(.Some(9223372036854775807), 100, 20000, 500) == 20000
-    assert clamp(.Some(25), 1, 50, 10) == 25
+    assert clamp(.Some(0.0), 1, 50, 10) == 1
+    assert clamp(.Some(-7.0), 1, 50, 10) == 1
+    assert clamp(.Some(51.0), 1, 50, 10) == 50
+    assert clamp(.Some(1e30), 100, 20000, 500) == 20000
+    assert clamp(.Some(25.0), 1, 50, 10) == 25
 }
 
 test "age, home path and flatten" {

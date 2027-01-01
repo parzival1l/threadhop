@@ -19,7 +19,7 @@ pub struct Args {
     /// Only tool calls naming a path containing this, and their results.
     pub path: Option<str> = .None
     /// Bytes of text per event before it is cut, 100-20000 (default 500).
-    pub max_chars_per_event: Option<i64> = .None
+    pub max_chars_per_event: Option<f64> = .None
 }
 
 pub const DESCRIPTION: str = """
@@ -31,6 +31,10 @@ pub const DESCRIPTION: str = """
     """
 
 pub const DEFAULT_MAX: u64 = 500
+
+/// Most bytes of a `tool` or `path` filter. Both are repeated in every continuation line,
+/// so a longer one could not fit a result with its continuation.
+pub const FILTER_MAX: u64 = 4096
 
 struct Opts {
     kinds: Vec<threadhop.model.Kind>
@@ -126,6 +130,8 @@ pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) ->
         threadhop.model.AddressError { message } => { return threadhop.render.error(message) }
         _ => ?
     }
+    let long = if (a.tool ?? "").len() > FILTER_MAX { "tool" } else if (a.path ?? "").len() > FILTER_MAX { "path" } else { "" }
+    if !long.is_empty() { return threadhop.render.error("read: ${long} may be at most ${FILTER_MAX} bytes") }
     let o = opts_of(a)
     let short = r.short.clone()
     let id = r.session.id.clone()
@@ -167,9 +173,17 @@ fn fill(mut ix: threadhop.index.Index, id: str, short: str, sp: threadhop.tools.
         // Select over the whole turn so a path filter still sees calls before `from`.
         for e in select(ix.events_span(id, t, 1, t)?.view_of(), o) {
             if e.n < from { continue }
-            if !page.push_tagged(event_text(e, short, false, 0, o.max, o.max_param), e.turn, e.n) {
-                return .Some(page.cut(e.turn, e.n, resume(short, sp.to, o)))
+            let line = event_text(e, short, false, 0, o.max, o.max_param)
+            if page.push_tagged(line, e.turn, e.n) { continue }
+            if page.lines.is_empty() {
+                // Even alone this event does not fit: show its head so the continuation
+                // starts after it, keeping room for the longest continuation line.
+                let reserve = resume(short, sp.to, o).line(std.u64.MAX, std.u64.MAX).len() + 1 + "…".len()
+                let room = if page.room > reserve + 1 { page.room - reserve - 1 } else { 0 }
+                let _ = page.push_tagged(threadhop.model.clip(line, room), e.turn, e.n)
+                continue
             }
+            return .Some(page.cut(e.turn, e.n, resume(short, sp.to, o)))
         }
     }
     .None
@@ -201,7 +215,7 @@ fn read_session(mut ix: threadhop.index.Index, r: threadhop.tools.Resolved, o: O
     if first == count + 1 {
         // Not even the last turn fits: read it like a turn address, keeping room for both last lines.
         let earlier = if count > 1 { earlier_line(short, count - 1, o) } else { "" }
-        if !earlier.is_empty() { page.cap -= earlier.len() + 1 }
+        if !earlier.is_empty() { page.cap = if page.cap > earlier.len() + 1 { page.cap - earlier.len() - 1 } else { 0 } }
         page.room = page.cap
         let sp = threadhop.tools.Span { turn: count, n: 1, to: count }
         let cut = fill(mut ix, id, short, sp, o, mut page)?
