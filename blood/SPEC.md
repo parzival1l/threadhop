@@ -185,6 +185,8 @@ events_ts         index on events(ts), for find without a query (newest first)
 
 `part` says which FTS table holds an event: 0 for a main session's prompt, reply, thinking or tool call, 1 for a main session's tool result, 2 for any event of a subagent session. `find` reads only the tables its kinds and `include_subagents` need, so leaving tool results and children out costs nothing at query time. A link comes from whichever side names it (the parent's tool result or the child's metadata) and is kept until its source is reindexed. The schema version is stored in `PRAGMA user_version` (6); a cache with another version is rebuilt.
 
+Each event's FTS row is written when its commit group commits, in one run per FTS table and in the same transaction as the event. `bsqlite` writes an FTS segment each time another statement interrupts a run of inserts into one FTS table, so inserting each row next to its event would write one segment per event and keep merging them.
+
 Harness roots are resolved to absolute paths without symlinks before they are scanned, so one directory yields the same source paths however `$HOME` is spelled (trailing slash, relative, through a symlink). A session belongs to the source that last wrote it (`sessions.source_path`). When a source read from its start writes to a session another source owns (a moved Codex rollout, a copied file), the session is dropped and rebuilt from the new source instead of getting its events twice; when a source read from its cursor meets a session that another source took over, it is read again from its start.
 
 Before each tool call (at most once a second), the server stats every source. A file that grew is read from its stored offset; a file that shrank or changed inode is reindexed from the start; a partial last line waits for the next call. No daemon or watcher runs.
@@ -225,6 +227,8 @@ Measured with a synthetic generator at 300,000 events, then on a real Mac's hist
 - `outline` and `read`: under 20 ms.
 - Freshness check with 2,000 unchanged sources: under 30 ms.
 - Full index build: over 20 MB of JSONL per second.
+
+Measured on a 4-core Linux orb with 300,000 synthetic events (337 MB of sources, `bench/run_bench.py`): full build 19.5 s (17.3 MB/s; 19.3–19.4 s in three more builds), short of its target; `find` with one rare term 0.4 ms p50, with three common terms 17 ms p50 and 88 ms p95; `outline` and `read` under 2.5 ms p50; freshness 8 ms over 1,232 sources.
 
 If `find` misses its targets because of the engine's FTS5 limits, replace `events_fts` with a BM25 inverted index written in Blood. The tool contract stays the same.
 
