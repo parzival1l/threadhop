@@ -262,8 +262,8 @@ pub struct EventFilter {
     pub path: str = ""
     /// ISO timestamp: only events at or after it.
     pub since: str = ""
-    /// Also search subagent (child) sessions. A `session` filter always searches them too.
-    pub subagents: bool = false
+    /// Deep search: subagent (child) sessions too. A `session` filter always searches them too.
+    pub deep: bool = false
 }
 
 pub fn EventFilter.is_empty(f: EventFilter) -> bool {
@@ -271,7 +271,7 @@ pub fn EventFilter.is_empty(f: EventFilter) -> bool {
 }
 
 /// Whether child sessions' events are searched.
-fn EventFilter.with_children(f: EventFilter) -> bool { f.subagents || !f.session.is_empty() }
+fn EventFilter.with_children(f: EventFilter) -> bool { f.deep || !f.session.is_empty() }
 
 /// The FTS tables (`threadhop.index.FTS_TABLES` parts) a search reads. Without a kind filter
 /// tool results are left out: main sessions' results live in their own table.

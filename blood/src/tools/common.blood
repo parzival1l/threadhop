@@ -31,6 +31,43 @@ pub fn HarnessArg.name(h: HarnessArg) -> str {
     }
 }
 
+/// Search depth. shallow: main-agent sessions only. deep: also every subagent session they spawned.
+@derive(Copy, Eq, Show, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum DepthArg {
+    /// Main-agent sessions only.
+    Shallow,
+    /// Main-agent sessions and every subagent session they spawned.
+    Deep,
+}
+
+pub fn DepthArg.name(d: DepthArg) -> str { if d == .Deep { "deep" } else { "shallow" } }
+
+/// `depth` decodes from any JSON value: "shallow" or "deep" (any case), anything else is
+/// shallow (clamped, not rejected; `depth_note` tells the caller).
+impl std.Json for DepthArg {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.name().to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { DepthArg.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        if v.as_str() is .Some(s) && std.text.ascii_lower_str(s.trim()) == "deep" { .Deep } else { .Shallow }
+    }
+    fn absent() -> Self fails { std.json.Bad } { .Shallow }
+}
+
+/// A note for a `depth` argument in `args` (a JSON object) that is neither "shallow" nor
+/// "deep", or "" when it is one of them or absent.
+pub fn depth_note(args: str) -> str {
+    // Malformed arguments get their error from the decoder.
+    let v = std.json.Value.parse(args) catch { std.json.Bad { .. } => { return "" } }
+    let d = v.get_view("depth") ?? { return "" }
+    if d.as_str() is .Some(s) {
+        let t = std.text.ascii_lower_str(s.trim())
+        if t == "deep" || t == "shallow" { return "" }
+    }
+    "depth ${threadhop.model.clip(d.encode(), 40)} is not shallow or deep; searched shallow (main-agent sessions only)."
+}
+
 /// `[a,b]` as tools print a kind list.
 pub fn kinds_text(ks: [threadhop.model.Kind]) -> str {
     let names: Vec<str> = []
