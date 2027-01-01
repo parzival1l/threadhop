@@ -124,7 +124,7 @@ fn Store.run_retrying(mut st: Store, mut s: State, r: Req) needs { std.sys.Fs, s
 /// One request against an open cache.
 pub fn run(mut ix: threadhop.index.Index, mut s: State, r: Req) needs { std.sys.Fs } fails { bsqlite.Error } {
     match r {
-        .Sessions => s.set_sessions(load_sessions(mut ix)?),
+        .Sessions => s.set_sessions(load_sessions_with(mut ix, s.show_subagents)?),
         .Turns { session } => s.set_turns(session, load_turns(mut ix, session)?),
         .Events { session, turn } => s.set_events(session, turn, load_events(mut ix, session, turn)?),
         .Search { query } => {
@@ -132,16 +132,21 @@ pub fn run(mut ix: threadhop.index.Index, mut s: State, r: Req) needs { std.sys.
             if words.is_empty() {
                 s.status = "Search needs letters or digits"
             } else {
-                s.set_hits(query, search(mut ix, query)?)
+                s.set_hits(query, search_with(mut ix, query, s.show_subagents)?)
             }
         }
         .Copy { .. } | .Refresh => (),
     }
 }
 
-/// Sessions newest first, with their short addresses and titles (or first prompts).
+/// Main sessions newest first, with their short addresses and titles (or first prompts).
 pub fn load_sessions(mut ix: threadhop.index.Index) -> Vec<SessionRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let (list, _) = ix.list_sessions("", "", "", SESSION_CAP)?
+    load_sessions_with(mut ix, false)?
+}
+
+/// `load_sessions`, with subagent sessions too when `children` is set.
+pub fn load_sessions_with(mut ix: threadhop.index.Index, children: bool) -> Vec<SessionRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (list, _) = ix.list_sessions_with("", "", "", SESSION_CAP, children)?
     let out: Vec<SessionRow> = []
     for se in list {
         let title = if se.title.is_empty() { ix.first_prompt(se.id)? } else { se.title.clone() }
@@ -154,6 +159,7 @@ pub fn load_sessions(mut ix: threadhop.index.Index) -> Vec<SessionRow> needs { s
             title: threadhop.model.clip(threadhop.tools.first_text_line(title), 200),
             updated_at: se.updated_at.clone(),
             turns: se.turn_count,
+            parent: if se.parent_id.is_empty() { "" } else { ix.short_id(se.parent_id)? },
         })
     }
     out
@@ -167,17 +173,34 @@ pub fn load_turns(mut ix: threadhop.index.Index, session: str) -> Vec<TurnRow> n
 
 pub fn load_events(mut ix: threadhop.index.Index, session: str, turn: u64) -> Vec<EventRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Vec<EventRow> = []
+    let children = ix.children(session)?
     for e in ix.events_span(session, turn, 1, turn)? {
-        out.push(EventRow { turn: e.turn, n: e.n, kind: e.kind, ts: e.ts.clone(), tool: e.tool.clone(), is_error: e.is_error, text: e.text.clone() })
+        let row = EventRow { turn: e.turn, n: e.n, kind: e.kind, ts: e.ts.clone(), tool: e.tool.clone(), is_error: e.is_error, text: e.text.clone() }
+        for c in children {
+            if c.turn == e.turn && c.event == e.n {
+                let title = if c.session.title.is_empty() { threadhop.tools.first_text_line(ix.first_prompt(c.session.id)?) } else { threadhop.model.first_line(c.session.title) }
+                let turns = if c.session.turn_count == 1 { "1 turn" } else { "${c.session.turn_count} turns" }
+                row.child = c.session.id.clone()
+                row.child_label = "→ sub ${ix.short_id(c.session.id)?}  \"${threadhop.model.clip(title, 80)}\"  ${turns}"
+            }
+        }
+        out.push(row)
     }
     out
 }
 
-/// The same BM25 ranking `find` uses, over every session.
+/// The same BM25 ranking `find` uses, over every kind of event (tool output included) of
+/// the main sessions.
 pub fn search(mut ix: threadhop.index.Index, query: str) -> Vec<HitRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    search_with(mut ix, query, false)?
+}
+
+/// `search`, over subagent sessions too when `children` is set.
+pub fn search_with(mut ix: threadhop.index.Index, query: str, children: bool) -> Vec<HitRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let (words, phrases) = threadhop.tools.find.parse_query(query)
     if words.is_empty() { return [] }
-    let ids = threadhop.tools.find.rank(mut ix, words.view_of(), phrases.view_of(), threadhop.index.EventFilter {}, HIT_CAP)?
+    let f = threadhop.index.EventFilter { kinds: ["prompt", "reply", "thinking", "tool_call", "tool_result"], subagents: children }
+    let ids = threadhop.tools.find.rank(mut ix, words.view_of(), phrases.view_of(), f, HIT_CAP)?
     let shorts: Map<str, str> = Map.new()
     let out: Vec<HitRow> = []
     for h in ix.hits(ids.view_of())? {

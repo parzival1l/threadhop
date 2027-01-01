@@ -15,6 +15,7 @@ const USAGE: str = """
       --kinds LIST       event kinds to show: prompt,reply,thinking,tool_call,tool_result
       --tool NAME        only tool calls and results of this tool
       --expand           expand the selected event
+      --subagents        list subagent sessions too (S toggles)
       --focus PANE       sessions, turns or events
       --no-outline       start with the turn navigator hidden
       --light            OpenCode light instead of dark
@@ -24,7 +25,7 @@ const USAGE: str = """
 
     Keys: j/k or arrows move, tab and h/l switch panes, enter opens, space expands,
     y (Cmd+C) copies the selected address, / (Cmd+F) searches, o shows the turn
-    navigator, [ and ] step turns, f filters sessions, t filters tools, 1-5 toggle
+    navigator, [ and ] step turns, S shows subagents, f filters sessions, t filters tools, 1-5 toggle
     event kinds (0 shows all), T switches light and dark, r refreshes, ? lists every
     key, q (Cmd+Q) quits.
     """
@@ -39,6 +40,7 @@ pub struct Opts {
     pub kinds: str = ""
     pub tool: str = ""
     pub expand: bool = false
+    pub subagents: bool = false
     pub focus: str = ""
     pub refresh: bool = true
     pub outline: bool = true
@@ -75,6 +77,7 @@ pub fn parse_args(args: [str]) -> Opts {
             o.h = h.to_f32()
         }
         else if a == "--expand" { o.expand = true }
+        else if a == "--subagents" { o.subagents = true }
         else if a == "--no-refresh" { o.refresh = false }
         else if a == "--no-outline" { o.outline = false }
         else if a == "--light" { o.light = true }
@@ -100,6 +103,7 @@ pub fn apply_opts(mut s: State, o: Opts) {
     if !o.tool.is_empty() { s.tool = o.tool.clone() }
     if !o.search.is_empty() { s.query = o.search.clone(); s.pending.push(.Search { query: o.search.clone() }) }
     s.outline_open = o.outline
+    if o.subagents { s.show_subagents = true }
     s.light = o.light
     s.help_open = o.keys
     if o.focus == "turns" { s.focus_pane(.Turns) }
@@ -125,6 +129,8 @@ pub fn Store.open_address(mut st: Store, mut s: State, address: str) needs { std
                         .Event { turn, n, .. } => (turn, n, .Events),
                         .Span { turn, n, .. } => (turn, n, .Events),
                     }
+                    // A subagent session is listed only while subagents are shown.
+                    if !res.session.parent_id.is_empty() { s.show_subagents = true }
                     s.jump = .Some(Jump { session: res.session.id.clone(), turn, n })
                     s.focus_pane(focus)
                 }

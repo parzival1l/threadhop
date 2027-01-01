@@ -38,6 +38,7 @@ pub enum Msg {
     ToggleOutline
     StepTurn(i64)
     ToggleTheme
+    ToggleSubagents
     FocusFilter
     FocusTool
     /// Leave a text field for the pane it filters.
@@ -63,7 +64,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Activate => match s.focus {
             .Sessions => s.focus_side(true),
             .Turns => s.focus = .Events,
-            .Events => s.toggle_expand(),
+            .Events => if !s.open_child() { s.toggle_expand() },
             .Results => { s.open_hit(); cmds.focus(ui.Id.none()) }
         },
         .Toggle => if s.focus == .Events { s.toggle_expand() },
@@ -99,6 +100,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ToggleOutline => s.toggle_outline(),
         .StepTurn(d) => s.step_turn(d),
         .ToggleTheme => s.light = !s.light,
+        .ToggleSubagents => s.toggle_subagents(),
         .FocusFilter => { s.focus = .Sessions; cmds.focus(filter_id()) }
         .FocusTool => { s.focus = .Events; cmds.focus(tool_id()) }
         .FieldDone(p) => { s.focus_pane(p); cmds.focus(ui.Id.none()) }
@@ -213,7 +215,8 @@ pub fn foldable(e: EventRow, cols: u64) -> bool {
 pub fn block_height(e: EventRow, expanded: bool, cols: u64) -> f32 {
     let (_, lines, more) = block_text(e, expanded, cols)
     if is_tool(e) {
-        return if expanded { TOOL_ROW_H + lines.to_f32() * MONO_LINE + 12.0 } else { TOOL_ROW_H }
+        let child = if e.child.is_empty() { 0.0 } else { TOOL_ROW_H }
+        return child + if expanded { TOOL_ROW_H + lines.to_f32() * MONO_LINE + 12.0 } else { TOOL_ROW_H }
     }
     let extra: u64 = if more { 1 } else { 0 }
     MSG_CHROME_H + (lines + extra).to_f32() * MONO_LINE
@@ -367,6 +370,8 @@ fn bind_keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 't' }, none, .FocusTool)
     v.key(.Char { ch: 'T' }, shift, .ToggleTheme)
     v.key(.Char { ch: 'T' }, none, .ToggleTheme)
+    v.key(.Char { ch: 'S' }, shift, .ToggleSubagents)
+    v.key(.Char { ch: 'S' }, none, .ToggleSubagents)
     v.key(.Char { ch: '0' }, none, .AllKinds)
     v.key(.Char { ch: '1' }, none, .ToggleKind(0))
     v.key(.Char { ch: '2' }, none, .ToggleKind(1))
@@ -508,12 +513,14 @@ fn draw_sessions(s: State, mut v: ui.View<Msg>, p: Palette, w: f32, body_h: f32)
                 v.row("l1", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center, gap: 7.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                     v.text_box("i", a.icon(), .Fixed { pt: 12.0 }, .Hug, text_style(mut v, activity_color(a, p), 12.0, ui.FACE_REGULAR))
                     let title = if r.title.is_empty() { "(no prompt)" } else { r.title }
+                    if !r.parent.is_empty() { title = "↳ ${title}" }
                     v.text_box("t", threadhop.model.clip(title, cols), .Fill, .Hug, text_style(mut v, p.text, 12.5, if sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
                     v.text("g", threadhop.render.age(r.updated_at, s.now_ns), text_style(mut v, p.muted, 11.5, ui.FACE_TABULAR_MONO))
                 }
                 v.row("l2", ui.Box { align: .Center, gap: 7.0, pad: ui.Insets { left: 19.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                     v.text("h", r.harness, text_style(mut v, p.harness(r.harness), 11.0, ui.FACE_SEMIBOLD))
-                    v.text_box("p", threadhop.model.clip(if r.project.is_empty() { "-" } else { r.project }, 28), .Fill, .Hug, text_style(mut v, p.muted, 11.0, ui.FACE_REGULAR))
+                    let where = if !r.parent.is_empty() { "sub of ${r.parent}" } else if r.project.is_empty() { "-" } else { r.project }
+                    v.text_box("p", threadhop.model.clip(where, 28), .Fill, .Hug, text_style(mut v, p.muted, 11.0, ui.FACE_REGULAR))
                     v.text("n", "${r.turns} ${if r.turns == 1 { "turn" } else { "turns" }}", text_style(mut v, p.muted, 11.0, ui.FACE_REGULAR))
                 }
             }
@@ -771,6 +778,14 @@ fn draw_tool_group(s: State, mut v: ui.View<Msg>, p: Palette, from: u64, to: u64
                         v.text("sz", "${fold}${threadhop.tools.size_text(e.text.len())}", text_style(mut v, p.muted, 11.0, ui.FACE_REGULAR))
                         v.text("a", addr, text_style(mut v, if sel { p.warning } else { p.muted }, 11.5, ui.FACE_MONO))
                         v.on_click(.CopyText(addr.clone()))
+                    }
+                    if !e.child.is_empty() {
+                        // The subagent this call spawned: enter (or a click) opens it.
+                        let crow = v.style(ui.Style { pad: ui.Insets { left: 33.0, top: 0.0, right: 10.0, bottom: 0.0 } })
+                        v.row("sub", ui.Box { h: .Fixed { pt: TOOL_ROW_H }, align: .Center, gap: 7.0, style: crow }) { mut v =>
+                            v.text_box("c", threadhop.model.clip(e.child_label, cols), .Fill, .Hug, text_style(mut v, p.primary, 12.0, ui.FACE_MONO))
+                            if sel { v.text("k", "enter opens it", text_style(mut v, p.muted, 11.0, ui.FACE_REGULAR)) }
+                        }
                     }
                     if expanded {
                         let (txt, _, more) = block_text(e, true, cols)
