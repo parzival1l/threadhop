@@ -1,0 +1,129 @@
+namespace threadhop.tools
+
+// Regression tests for the robustness report, tool output: each calls a tool the way a client
+// would, with the input that used to crash it or overflow the budget.
+// Helpers (Conv, corpus, call, addrs, ...) come from common_tests.blood.
+
+fn rep(s: str, n: u64) -> str { std.text.join(Vec.filled(n, s.clone()), "") }
+
+test "since: ages past the epoch, even beyond 64 bits, clamp to it instead of crashing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-since")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        for since in ["9999999999999999999d", "9223372036854775807s", "9223372036854775808s", "18446744073709551615w"] {
+            let r = call(mut ix, "find", "{\"query\":\"gamma\",\"since\":\"${since}\"}", home)?
+            assert !r.is_error
+            assert addrs(r.text).len() == 4
+            assert !call(mut ix, "outline", "{\"since\":\"${since}\"}", home)?.is_error
+        }
+    }
+}
+
+test "errors stay within the budget and clip the input they repeat" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-errbudget")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let big = 40000
+        let cases: Vec<(str, str)> = [
+            ("read", "{\"address\":\"${rep("x", big)}\"}"),
+            ("read", "{\"address\":\"aaaa0001/t1${rep("!", big)}\"}"),
+            ("find", "{\"query\":\"${rep(".", big)}\"}"),
+            ("find", "{\"query\":\"a\",\"since\":\"${rep("y", big)}\"}"),
+            ("outline", "{\"${rep("k", big)}\":1}"),
+            (rep("t", big), "{}"),
+        ]
+        for c in cases {
+            let r = call(mut ix, c.0, c.1, home)?
+            assert r.is_error
+            assert r.text.len() < 2000
+        }
+    }
+}
+
+test "read: a session read with a filter too long to repeat is an error, not a crash" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-longfilter")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        for key in ["tool", "path"] {
+            let r = call(mut ix, "read", "{\"address\":\"aaaa0001\",\"${key}\":\"${rep("x", 29900)}\"}", home)?
+            assert r.is_error
+            assert r.text.contains("at most ${threadhop.tools.read.FILTER_MAX} bytes")
+            let ok = call(mut ix, "read", "{\"address\":\"aaaa0001\",\"${key}\":\"${rep("x", threadhop.tools.read.FILTER_MAX)}\"}", home)?
+            assert !ok.is_error
+            assert ok.text.len() <= threadhop.render.BUDGET
+        }
+    }
+}
+
+test "read: an event with a huge tool name fits and the continuation moves past it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-hugetool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let c = Conv { sid: S1, cwd: "/home/dev/web" }
+        c.prompt("2026-05-01T10:00:00Z", "hello")
+        c.tool("2026-05-01T10:00:01Z", rep("T", 40000), "{\"command\":\"ls\"}", "ok", false)
+        c.reply("2026-05-01T10:00:02Z", "done")
+        write_conv(home, c)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        for addr in ["aaaa0001/t1", "aaaa0001", "aaaa0001/t1.e2-t1", "aaaa0001/t1.e2"] {
+            let r = call(mut ix, "read", "{\"address\":\"${addr}\"}", home)?
+            assert !r.is_error
+            assert r.text.len() <= threadhop.render.BUDGET
+            assert !r.text.contains("Cut at the size limit")
+            assert r.text.contains("aaaa0001/t1.e2  tool_call ${rep("T", threadhop.tools.TOOL_NAME_MAX)}…  ")
+        }
+        assert addrs(call(mut ix, "read", "{\"address\":\"aaaa0001/t1\"}", home)?.text) == ["aaaa0001/t1.e1", "aaaa0001/t1.e2", "aaaa0001/t1.e4"]
+    }
+}
+
+test "numbers of any size or form are clamped, never rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-clamp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        corpus(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        for v in ["9223372036854775807", "9223372036854775808", "1e30", "-9223372036854775809", "5.0", "1e3", "-1e300"] {
+            let o = call(mut ix, "outline", "{\"limit\":${v}}", home)?
+            assert !o.is_error
+            assert o.text.contains(" of 2 sessions.")
+            assert !call(mut ix, "find", "{\"query\":\"gamma\",\"limit\":${v}}", home)?.is_error
+            assert !call(mut ix, "read", "{\"address\":\"aaaa0001/t1\",\"max_chars_per_event\":${v}}", home)?.is_error
+        }
+        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"limit\":2.0}", home)?.text).len() == 2
+        assert addrs(call(mut ix, "find", "{\"query\":\"gamma\",\"limit\":2.9}", home)?.text).len() == 2
+    }
+}
+
+test "read: an event's trailing newlines come back byte for byte" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-newline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let c = Conv { sid: S1, cwd: "/home/dev/web" }
+        c.prompt("2026-05-01T10:00:00Z", "hello")
+        c.tool("2026-05-01T10:00:01Z", "Bash", "{\"command\":\"ls\"}", "first line\nsecond line\n\n", false)
+        write_conv(home, c)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let stored = ix.session_events(S1)?[2].text.clone()
+        assert stored.ends_with("\n")
+        let r = call(mut ix, "read", "{\"address\":\"aaaa0001/t1.e3\"}", home)?
+        assert r.text == "${threadhop.render.REFERENCE}\naaaa0001/t1.e3  tool_result Bash ✓  ${stored}"
+    }
+}

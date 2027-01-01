@@ -2,10 +2,18 @@ namespace threadhop.tools.find
 
 // `find`: events by text and filters, ranked by BM25.
 //
-// The engine runs AND-only FTS5 queries and BM25 is a sum of per-term scores, so each
-// query word runs as its own MATCH (filters applied in SQL), each event's scores are
-// added up, and events are ordered by: matched every word, matched more quoted phrases,
-// matched more words, higher summed score.
+// Query words are the search terms, except stopwords (kept for quoted phrases only, unless
+// the query has nothing else); a camelCase word searches as the phrase of its parts. Hits
+// come in three passes until `limit` is reached:
+//   1. one AND MATCH over every term and quoted phrase, best BM25 first;
+//   2. without a quoted phrase, one AND MATCH over every term;
+//   3. per term: each term that is not very common (`Index.is_common`) runs as its own
+//      MATCH (at most `TERM_CAP` rows) and each event's scores are added up; a very common
+//      term only counts as matched, through an AND with each scored term. Events are
+//      ordered by: matched every term, matched more quoted phrases, matched more terms,
+//      higher summed score.
+// When only very common terms remain and BM25 over them exceeds the engine's limits, the
+// newest matches are listed instead.
 
 @derive(std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields)
@@ -27,7 +35,7 @@ pub struct Args {
     /// Only events this recent: 30m, 12h, 7d, 2w, or an ISO date.
     pub since: Option<str> = .None
     /// Hits to return, 1-50 (default 10).
-    pub limit: Option<i64> = .None
+    pub limit: Option<f64> = .None
 }
 
 pub const DESCRIPTION: str = """
@@ -45,8 +53,10 @@ const SNIPPET: u64 = 160
 /// Most bytes of one hit line, so 50 hits always fit the budget.
 const LINE_MAX: u64 = 420
 
-/// The words and quoted phrases of a query. Words include the words inside phrases;
+/// The search terms and quoted phrases of a query. Terms include the words inside phrases;
 /// both are deduplicated case-insensitively. Words without letters or digits are dropped.
+/// A camelCase word becomes the phrase of its lowercase parts (`LeaseToken` → `lease token`),
+/// which finds it inside longer identifiers (`renewLeaseToken`).
 pub fn parse_query(q: str) -> (Vec<str>, Vec<str>) {
     let words: Vec<str> = []
     let phrases: Vec<str> = []
@@ -54,19 +64,42 @@ pub fn parse_query(q: str) -> (Vec<str>, Vec<str>) {
     let parts = q.split("\"")
     for i in 0..parts.len() {
         let quoted = i % 2 == 1
-        let ws: Vec<str> = []
-        for w in parts[i].split(" ") {
-            for x in w.split("\t") {
-                let t = x.trim()
-                if has_word_byte(t) { ws.push(t) }
-            }
-        }
+        let ws = query_words(parts[i])
         for w in ws {
-            if seen.insert(std.text.ascii_lower_str(w)) { words.push(w.clone()) }
+            let camel = threadhop.tokens.camel_phrase(w)
+            let term = if camel.is_empty() { w.clone() } else { camel }
+            if seen.insert(std.text.ascii_lower_str(term)) { words.push(term) }
         }
         if quoted && ws.len() > 1 { phrases.push(std.text.join(ws, " ")) }
     }
     (words, phrases)
+}
+
+/// The words of `s` split on spaces and tabs, keeping those with a letter or digit.
+fn query_words(s: str) -> Vec<str> {
+    let ws: Vec<str> = []
+    for w in s.split(" ") {
+        for x in w.split("\t") {
+            let t = x.trim()
+            if has_word_byte(t) { ws.push(t) }
+        }
+    }
+    ws
+}
+
+/// Words too common in English to rank by: dropped from a query's terms unless nothing else
+/// is left, but kept inside quoted phrases.
+const STOPWORDS: [str; 64] = [
+    "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at", "be", "been", "but", "by", "can",
+    "could", "did", "do", "does", "for", "from", "had", "has", "have", "how", "i", "if", "in", "into", "is", "it",
+    "its", "me", "my", "no", "not", "of", "on", "or", "our", "should", "so", "than", "that", "the", "their", "then",
+    "there", "these", "this", "to", "was", "we", "were", "what", "when", "where", "which", "why", "will", "with", "would", "you",
+]
+
+pub fn is_stopword(term: str) -> bool {
+    let t = std.text.ascii_lower_str(term)
+    for s in STOPWORDS { if s == t { return true } }
+    false
 }
 
 fn has_word_byte(s: str) -> bool {
@@ -96,29 +129,94 @@ fn better(a: Acc, b: Acc, all: u64) -> Ordering {
     .Equal
 }
 
+/// `match_scores`, or nothing when the engine's limits refuse the query.
+fn scores_or_none(mut ix: threadhop.index.Index, expr: str, f: threadhop.index.EventFilter, cap: u64) -> Option<Vec<threadhop.index.Scored>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    match try ix.match_scores(expr, f, cap) {
+        .Ok(v) => .Some(v),
+        .Err(e) => { if e is .ResourceLimit { .None } else { fail e } }
+    }
+}
+
+/// The FTS5 expression that matches every one of `terms` (implicit AND).
+fn and_expr(terms: [str]) -> str {
+    let qs: Vec<str> = []
+    for t in terms { qs.push(threadhop.index.quote_term(t)) }
+    std.text.join(qs, " ")
+}
+
 /// Row IDs of the best `limit` events for the query, best first.
 pub fn rank(mut ix: threadhop.index.Index, words: [str], phrases: [str], f: threadhop.index.EventFilter, limit: u64) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let terms: Vec<str> = []
+    for w in words { if !is_stopword(w) { terms.push(w.clone()) } }
+    if terms.is_empty() { for w in words { terms.push(w.clone()) } }
+    let out: Vec<i64> = []
+    let seen: Set<i64> = Set.new()
+    // With project, harness or path filters the AND passes check rows after the LIMIT.
+    let and_cap = if f.post() { TERM_CAP } else { limit }
+    // 1-2. Events with every term (and phrase), best BM25 first.
+    let all_terms = terms.clone()
+    for p in phrases { all_terms.push(p.clone()) }
+    let and_failed = false
+    let passes: Vec<Vec<str>> = [all_terms]
+    if !phrases.is_empty() { passes.push(terms.clone()) }
+    for pass in passes {
+        if out.len() >= limit { break }
+        match move scores_or_none(mut ix, and_expr(pass.view_of()), f, and_cap)? {
+            .Some(scs) => for sc in scs {
+                if out.len() == limit { break }
+                if seen.insert(sc.rowid) { out.push(sc.rowid) }
+            },
+            .None => { and_failed = true }
+        }
+    }
+    if out.len() >= limit { return out }
+    // 3. Events with some of the terms, scored term by term (one term: pass 1 found them all).
+    let scored: Vec<str> = []
+    let common: Vec<str> = []
+    if terms.len() > 1 || and_failed {
+        for t in terms { if ix.is_common(t)? { common.push(t.clone()) } else { scored.push(t.clone()) } }
+    }
     let accs: Vec<Acc> = []
     let at: Map<i64, u64> = Map.new()
-    for w in words {
-        for sc in ix.match_scores(threadhop.index.quote_term(w), f, TERM_CAP)? {
+    for w in scored {
+        let scs = scores_or_none(mut ix, threadhop.index.quote_term(w), f, TERM_CAP)? ?? []
+        for sc in scs {
             match at.lookup(sc.rowid) {
                 .Some(i) => { accs[i].score += sc.score; accs[i].words += 1 }
                 .None => { at.insert(sc.rowid, accs.len()); accs.push(Acc { rowid: sc.rowid, score: sc.score, words: 1, phrases: 0 }) }
             }
         }
     }
-    for p in phrases {
-        for sc in ix.match_scores(threadhop.index.quote_term(p), f, TERM_CAP)? {
-            if at.lookup(sc.rowid) is .Some(i) { accs[i].phrases += 1 }
+    // A very common term still counts as matched where it meets a scored one (an AND with
+    // the rarer term is cheap); it adds no score.
+    if !accs.is_empty() {
+        for c in common {
+            let met: Set<i64> = Set.new()
+            for w in scored {
+                let pair: Vec<str> = [w.clone(), c.clone()]
+                let scs = scores_or_none(mut ix, and_expr(pair.view_of()), f, TERM_CAP)? ?? []
+                for sc in scs {
+                    if !met.insert(sc.rowid) { continue }
+                    if at.lookup(sc.rowid) is .Some(i) { accs[i].words += 1 }
+                }
+            }
+        }
+        for p in phrases {
+            let scs = scores_or_none(mut ix, threadhop.index.quote_term(p), f, TERM_CAP)? ?? []
+            for sc in scs {
+                if at.lookup(sc.rowid) is .Some(i) { accs[i].phrases += 1 }
+            }
         }
     }
-    let all = words.len()
+    let all = scored.len() + common.len()
     accs.sort_by { a, b => better(a, b, all) }
-    let out: Vec<i64> = []
     for a in accs {
         if out.len() == limit { break }
-        out.push(a.rowid)
+        if seen.insert(a.rowid) { out.push(a.rowid) }
+    }
+    // Only very common terms, too many to rank: the newest events with all of them.
+    if out.is_empty() && and_failed && scored.is_empty() {
+        for id in ix.match_newest(and_expr(terms.view_of()), f, limit)? { if seen.insert(id) { out.push(id) } }
     }
     out
 }
@@ -164,10 +262,13 @@ pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) ->
     let query = (a.query ?? "").trim()
     let (words, phrases) = parse_query(query)
     if words.is_empty() && f.is_empty() {
-        if !query.is_empty() { return threadhop.render.error("find: query \"${query}\" has no words to search; give letters or digits, or use filters (session, project, harness, kind, tool, path, since)") }
+        if !query.is_empty() { return threadhop.render.error("find: query \"${threadhop.model.clip(query, threadhop.render.ECHO_MAX)}\" has no words to search; give letters or digits, or use filters (session, project, harness, kind, tool, path, since)") }
         return threadhop.render.error("find needs a query or at least one filter (session, project, harness, kind, tool, path, since)")
     }
     let hits = if words.is_empty() { ix.recent_hits(f, limit)? } else { ix.hits(rank(mut ix, words.view_of(), phrases.view_of(), f, limit)?.view_of())? }
+    // Snippets center on the words as typed and on the parts of camelCase ones.
+    let marks = query_words(query.replace("\"", " "))
+    for w in words { for x in w.split(" ") { if !marks.contains(x) { marks.push(x.clone()) } } }
     if hits.is_empty() {
         let hint = if words.is_empty() { "No events match these filters." } else { "No hits. Try fewer or different words, or drop filters." }
         return threadhop.render.Reply { text: threadhop.render.finish(false, [], ctx, [hint]) }
@@ -182,7 +283,7 @@ pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) ->
             first = threadhop.model.event_address(short, h.event.turn, h.event.n)
             first_turn = threadhop.model.turn_address(short, h.event.turn)
         }
-        if !page.push(hit_line(h, short, words.view_of(), ctx.now_ns)) { break }
+        if !page.push(hit_line(h, short, marks.view_of(), ctx.now_ns)) { break }
     }
     let n = page.lines.len()
     let last = "${n} ${if n == 1 { "hit" } else { "hits" }}. Read one with read ${first}, or see its turn with outline ${first_turn}."

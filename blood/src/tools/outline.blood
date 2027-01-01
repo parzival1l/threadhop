@@ -15,7 +15,7 @@ pub struct Args {
     /// Session list only: updated this recently: 30m, 12h, 7d, 2w, or an ISO date.
     pub since: Option<str> = .None
     /// Sessions to list, or a session's last turns to show, 1-100 (default 30).
-    pub limit: Option<i64> = .None
+    pub limit: Option<f64> = .None
 }
 
 pub const DESCRIPTION: str = """

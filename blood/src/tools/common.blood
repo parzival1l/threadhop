@@ -53,10 +53,14 @@ pub fn size_text(n: u64) -> str {
     "${n / 1_000_000}.${(n % 1_000_000) / 100_000} MB"
 }
 
+/// Most bytes of a tool name in a label, so a hostile or broken transcript cannot push
+/// an event's line past any tool's line limit.
+pub const TOOL_NAME_MAX: u64 = 100
+
 /// `tool_result Bash ✗`: the kind, the tool and, for results, the outcome.
 pub fn kind_label(e: threadhop.model.Event) -> str {
     let s = e.kind.name()
-    if !e.tool.is_empty() { s.push(" ${e.tool}") }
+    if !e.tool.is_empty() { s.push(" ${threadhop.model.clip(threadhop.model.first_line(e.tool), TOOL_NAME_MAX)}") }
     if e.kind == .ToolResult { s.push(if e.is_error { " ✗" } else { " ✓" }) }
     s
 }

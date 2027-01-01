@@ -138,7 +138,7 @@ pub struct AddressError {
 const ADDRESS_FORMS: str = "expected SESSION, SESSION/tN, SESSION/tA-B, SESSION/tN.eM, SESSION/tN.eM@OFFSET or SESSION/tN.eM-tB"
 
 fn bad_address(input: str, why: str) -> AddressError {
-    AddressError { message: "bad address \"${input}\": ${why}; ${ADDRESS_FORMS}" }
+    AddressError { message: "bad address \"${clip(input, 200)}\": ${why}; ${ADDRESS_FORMS}" }
 }
 
 fn is_session_byte(b: u8) -> bool {
