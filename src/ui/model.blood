@@ -85,6 +85,8 @@ pub struct HitRow {
     pub ts: str
     pub project: str
     pub snippet: str
+    /// The parent session's short address for a hit in a subagent session ("" otherwise).
+    pub parent: str = ""
 }
 
 /// I/O the view model asks for.
@@ -160,8 +162,9 @@ pub struct State {
     pub help_open: bool = false
     /// The turn navigator column is shown inside the transcript pane.
     pub outline_open: bool = true
-    /// The session list shows subagent sessions too (hidden by default).
-    pub show_subagents: bool = false
+    /// Search depth is deep: the session list and search cover subagent sessions too
+    /// (shallow, main-agent sessions only, by default).
+    pub deep: bool = false
     /// OpenCode light instead of dark.
     pub light: bool = false
     /// Room the native title bar takes at the top and, for the traffic lights, on the left
@@ -421,22 +424,27 @@ pub fn State.toggle_outline(mut s: State) {
     if !s.outline_open && s.focus == .Turns { s.focus = .Events }
 }
 
-/// Shows or hides subagent sessions in the session list (and search).
-pub fn State.toggle_subagents(mut s: State) {
-    s.show_subagents = !s.show_subagents
-    s.status = if s.show_subagents { "Showing subagent sessions" } else { "Subagent sessions hidden" }
+/// "shallow" or "deep".
+pub fn State.depth(s: State) -> str { if s.deep { "deep" } else { "shallow" } }
+
+/// Switches search depth: deep lists and searches subagent sessions too. An open search
+/// with hits runs again at the new depth.
+pub fn State.toggle_depth(mut s: State) {
+    s.deep = !s.deep
+    s.status = "Search depth: ${s.depth()}"
     s.pending.push(.Sessions)
+    if s.search_open && !s.hits_for.is_empty() { s.pending.push(.Search { query: s.hits_for.clone() }) }
 }
 
 /// Opens the subagent session the selected tool call spawned; false when it spawned none.
-/// A hidden subagent turns the subagent list on first.
+/// A subagent hidden by a shallow depth switches the depth to deep first.
 pub fn State.open_child(mut s: State) -> bool {
     let .Some(e) = s.event() else { return false }
     if e.child.is_empty() { return false }
     s.jump = .Some(Jump { session: e.child.clone(), turn: 1, n: 1 })
     s.focus = .Events
-    if s.find_shown(e.child) is .None && !s.show_subagents {
-        s.show_subagents = true
+    if s.find_shown(e.child) is .None && !s.deep {
+        s.deep = true
         s.pending.push(.Sessions)
     } else {
         s.goto_session(e.child)

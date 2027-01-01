@@ -16,12 +16,12 @@ pub struct Args {
     pub since: Option<str> = .None
     /// Sessions to list, or a session's last turns to show, 1-100 (default 30).
     pub limit: Option<f64> = .None
-    /// Session list only: also list subagent sessions (hidden by default).
-    pub include_subagents: Option<bool> = .None
+    /// Session list only (default shallow).
+    pub depth: Option<threadhop.tools.DepthArg> = .None
 }
 
 pub const DESCRIPTION: str = """
-    Show the shape of sessions without their content. No address: sessions newest first (subagent sessions only with include_subagents=true). A session: one line per turn (prompt, tools and files, ✗/✓ outcomes, last reply); a turn that spawned subagents lists them as "→ sub ADDRESS", and a subagent's header names its parent. A turn or range: one line per event with its size. Addresses are shared by find, outline and read.
+    Show the shape of sessions without their content. No address: sessions newest first; depth=deep also searches subagents' work. A session: one line per turn (prompt, tools and files, ✗/✓ outcomes, last reply); a turn that spawned subagents lists them as "→ sub ADDRESS", and a subagent's header names its parent. A turn or range: one line per event with its size. Addresses are shared by find, outline and read.
     Example:
       find query="fts rebuild"  -> a1b2c3d4/t12.e7  tool_call Edit  2d  threadhop  db.py: "…"
       outline address=a1b2c3d4/t12  -> one line per event of turn 12
@@ -149,7 +149,7 @@ fn list_sessions(mut ix: threadhop.index.Index, a: Args, limit: u64, ctx: thread
         since = threadhop.render.parse_since(s, ctx.now_ns) catch { threadhop.render.BadArg { message } => { return threadhop.render.error(message) } }
     }
     let harness = if a.harness is .Some(h) { h.name() } else { "" }
-    let (sessions, total) = ix.list_sessions_with(a.project ?? "", harness, since, limit, a.include_subagents ?? false)?
+    let (sessions, total) = ix.list_sessions_with(a.project ?? "", harness, since, limit, a.depth == .Some(.Deep))?
     if sessions.is_empty() {
         let msg = if total == 0 && a.project.is_none() && a.harness.is_none() && a.since.is_none() { "No sessions are indexed yet." } else { "No sessions match these filters." }
         return threadhop.render.Reply { text: threadhop.render.finish(false, [], ctx, [msg]) }
@@ -164,6 +164,6 @@ fn list_sessions(mut ix: threadhop.index.Index, a: Args, limit: u64, ctx: thread
     let n = page.lines.len()
     let last = "${n} of ${total} sessions. See one with outline ${first}."
     if total > n { last.push(" Older ones: raise limit (max 100) or filter with project, harness or since.") }
-    if a.include_subagents != .Some(true) && ix.child_total()? > 0 { last.push(" Subagent sessions are hidden: include_subagents=true lists them.") }
+    if a.depth != .Some(.Deep) && ix.child_total()? > 0 { last.push(" Subagent sessions are hidden: depth=deep lists them.") }
     threadhop.render.Reply { text: threadhop.render.finish(true, page.lines.view_of(), ctx, [last]) }
 }

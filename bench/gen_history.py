@@ -17,7 +17,7 @@ so the event numbering ThreadHop is meant to produce is known for every session:
 e1 is the prompt, then for each step its thinking, reply, tool_call and tool_result,
 in that order. `--events N` counts these events (prompt, thinking, reply, tool_call,
 tool_result) over main-agent sessions only. Subagent sessions come on top: ThreadHop indexes
-them as child sessions, hidden unless a tool asks for them (include_subagents). Decoys
+them as child sessions, searched only at depth=deep (the default, shallow, covers main-agent sessions). Decoys
 (sidechain copies, injected context, backups) come on top too and must never be indexed.
 
 Outputs besides the history:
@@ -866,7 +866,7 @@ def golden_manifest(sessions_by_h, extras, end_iso):
         "end": end_iso,
         "note": "Positions use ThreadHop addresses: turn and event numbers count from 1, e1 is the prompt. "
                 "Every term occurs in exactly one main-agent event; absent_terms occur only in content ThreadHop must skip; "
-                "subagent_terms occur only in child_sessions, which tools show only with include_subagents.",
+                "subagent_terms occur only in child_sessions, which tools search only at depth=deep.",
         "sessions": sessions,
         "terms": terms,
         "shared_terms": [{"term": GOLDEN_SHARED, "hits": shared}],

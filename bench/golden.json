@@ -1,7 +1,7 @@
 {
   "version": 1,
   "end": "2026-12-31T00:00:00Z",
-  "note": "Positions use ThreadHop addresses: turn and event numbers count from 1, e1 is the prompt. Every term occurs in exactly one main-agent event; absent_terms occur only in content ThreadHop must skip; subagent_terms occur only in child_sessions, which tools show only with include_subagents.",
+  "note": "Positions use ThreadHop addresses: turn and event numbers count from 1, e1 is the prompt. Every term occurs in exactly one main-agent event; absent_terms occur only in content ThreadHop must skip; subagent_terms occur only in child_sessions, which tools search only at depth=deep.",
   "sessions": [
     {
       "harness": "claude",

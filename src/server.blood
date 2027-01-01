@@ -231,13 +231,19 @@ fn bad_args(tool: str, bad: std.json.Bad, fields: str) -> threadhop.render.Reply
     threadhop.render.error("${tool}: bad arguments: ${threadhop.model.clip(bad.format(), 2 * threadhop.render.ECHO_MAX)}. Accepted: ${fields}.")
 }
 
-pub fn dispatch(mut ix: threadhop.index.Index, name: str, args: str, ctx: threadhop.render.Ctx) -> threadhop.render.Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn dispatch(mut ix: threadhop.index.Index, name: str, args: str, ctx0: threadhop.render.Ctx) -> threadhop.render.Reply needs { std.sys.Fs } fails { bsqlite.Error } {
+    // An unknown `depth` searches shallow and says so.
+    let ctx = ctx0.clone()
+    if name == "find" || name == "outline" {
+        let note = threadhop.tools.depth_note(args)
+        if !note.is_empty() { ctx.notes.push(note) }
+    }
     if name == "find" {
-        let a = std.json.decode<threadhop.tools.find.Args>(args) catch { bad => { return bad_args(name, bad, "query, session, project, harness, kind, tool, path, since, limit, include_subagents") } }
+        let a = std.json.decode<threadhop.tools.find.Args>(args) catch { bad => { return bad_args(name, bad, "query, session, project, harness, kind, tool, path, since, limit, depth") } }
         return threadhop.tools.find.run(mut ix, a, ctx)?
     }
     if name == "outline" {
-        let a = std.json.decode<threadhop.tools.outline.Args>(args) catch { bad => { return bad_args(name, bad, "address, project, harness, since, limit, include_subagents") } }
+        let a = std.json.decode<threadhop.tools.outline.Args>(args) catch { bad => { return bad_args(name, bad, "address, project, harness, since, limit, depth") } }
         return threadhop.tools.outline.run(mut ix, a, ctx)?
     }
     if name == "read" {

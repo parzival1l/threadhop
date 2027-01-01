@@ -36,12 +36,12 @@ pub struct Args {
     pub since: Option<str> = .None
     /// Hits to return, 1-50 (default 10).
     pub limit: Option<f64> = .None
-    /// Also search subagent sessions (hidden by default). A session filter always includes them.
-    pub include_subagents: Option<bool> = .None
+    /// Default shallow. A session filter always covers that session's subagents too.
+    pub depth: Option<threadhop.tools.DepthArg> = .None
 }
 
 pub const DESCRIPTION: str = """
-    Search every coding-agent session on this machine (Claude Code, Codex, OpenCode, Antigravity) by words and filters, ranked by BM25. Without query, lists matching events newest first. One line per hit, starting with its address. Searches prompts, replies, thinking and tool calls; add kind=[tool_result] to search tool output. Subagent sessions are left out unless include_subagents=true; their hits say "subagent of PARENT". Addresses are shared by find, outline and read.
+    Search every coding-agent session on this machine (Claude Code, Codex, OpenCode, Antigravity) by words and filters, ranked by BM25. Without query, lists matching events newest first. One line per hit, starting with its address. Searches prompts, replies, thinking and tool calls; add kind=[tool_result] to search tool output. depth=deep also searches subagents' work; their hits say "subagent of PARENT". Addresses are shared by find, outline and read.
     Example:
       find query="fts rebuild" project=threadhop  -> a1b2c3d4/t12.e7  tool_call Edit  2d  threadhop  db.py: "…"
       outline address=a1b2c3d4/t12  -> one line per event of turn 12
@@ -289,7 +289,7 @@ pub fn run(mut ix: threadhop.index.Index, a: Args, ctx: threadhop.render.Ctx) ->
     if a.harness is .Some(h) { f.harness = h.name() }
     if a.kind is .Some(ks) { for k in ks { let n = k.kind().name(); if !f.kinds.contains(n) { f.kinds.push(n) } } }
     if a.tool is .Some(t) { f.tool = t.trim() }
-    f.subagents = a.include_subagents ?? false
+    f.deep = a.depth == .Some(.Deep)
     if a.path is .Some(p) { f.path = p.clone() }
     if a.since is .Some(s) {
         f.since = threadhop.render.parse_since(s, ctx.now_ns) catch { threadhop.render.BadArg { message } => { return threadhop.render.error(message) } }

@@ -34,7 +34,7 @@ fn family(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("${dir}/agent-${CHILD}.jsonl", c.text())?
 }
 
-test "subagents: hidden from find and the session list by default" {
+test "subagents: a shallow search (the default) leaves them out of find and the session list" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("th-sub")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -53,11 +53,13 @@ test "subagents: hidden from find and the session list by default" {
         assert list.contains("\nbbbb0002  claude")
         assert !list.contains(CHILD[0..8])
         assert last_line(list).starts_with("2 of 2 sessions.")
-        assert last_line(list).contains("include_subagents=true")
+        assert last_line(list).contains(" Subagent sessions are hidden: depth=deep lists them.")
+        // An explicit shallow depth is the default.
+        assert addrs(call(mut ix, "find", "{\"query\":\"quillfeather\",\"depth\":\"shallow\"}", home)?.text).is_empty()
     }
 }
 
-test "subagents: include_subagents shows them in find and in the session list" {
+test "subagents: depth=deep searches them in find and lists them in the session list" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("th-sub")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -65,21 +67,41 @@ test "subagents: include_subagents shows them in find and in the session list" {
         family(home)?
         let ix = open_index(home)?
         defer threadhop.index.Index.close(move ix)
-        let f = call(mut ix, "find", "{\"query\":\"quillfeather\",\"include_subagents\":true}", home)?
+        let f = call(mut ix, "find", "{\"query\":\"quillfeather\",\"depth\":\"deep\"}", home)?
         assert addrs(f.text) == ["cafe0001/t1.e2"]
         assert f.text.contains("\ncafe0001/t1.e2  reply  subagent of aaaa0001  ")
         // A session filter naming the child searches it without the flag.
         assert addrs(call(mut ix, "find", "{\"query\":\"quillfeather\",\"session\":\"cafe0001\"}", home)?.text) == ["cafe0001/t1.e2"]
         // Main-session hits are unchanged and carry no subagent mark.
-        let main = call(mut ix, "find", "{\"query\":\"reviewer\",\"include_subagents\":true}", home)?.text
+        let main = call(mut ix, "find", "{\"query\":\"reviewer\",\"depth\":\"deep\"}", home)?.text
         assert addrs(main) == ["aaaa0001/t1.e4"]
         assert !main.contains("subagent of")
-        let list = call(mut ix, "outline", "{\"include_subagents\":true}", home)?.text
+        let list = call(mut ix, "outline", "{\"depth\":\"deep\"}", home)?.text
         assert list.contains("\ncafe0001  claude  /home/dev/web")
         assert list.contains("subagent of aaaa0001/t1.e2")
         assert last_line(list).starts_with("3 of 3 sessions.")
-        let bad = call(mut ix, "find", "{\"query\":\"x\",\"include_subagents\":\"yes\"}", home)?
-        assert bad.is_error
+        assert !last_line(list).contains("hidden")
+    }
+}
+
+test "subagents: an unknown depth searches shallow with a note, not an error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-sub")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        family(home)?
+        let ix = open_index(home)?
+        defer threadhop.index.Index.close(move ix)
+        let f = call(mut ix, "find", "{\"query\":\"quillfeather reviewer\",\"depth\":\"deepest\"}", home)?
+        assert !f.is_error
+        assert addrs(f.text) == ["aaaa0001/t1.e4"]
+        assert f.text.contains("\ndepth \"deepest\" is not shallow or deep; searched shallow (main-agent sessions only).\n")
+        let t = call(mut ix, "outline", "{\"depth\":true}", home)?
+        assert !t.is_error && !t.text.contains(CHILD[0..8])
+        assert t.text.contains("\ndepth true is not shallow or deep; searched shallow")
+        // Any case of a known depth is that depth, without a note.
+        let d = call(mut ix, "find", "{\"query\":\"quillfeather\",\"depth\":\"Deep\"}", home)?.text
+        assert addrs(d) == ["cafe0001/t1.e2"] && !d.contains("is not shallow")
     }
 }
 

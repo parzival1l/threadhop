@@ -84,6 +84,32 @@ test "a search hit jumps to its session, turn and event" {
     }
 }
 
+test "a shallow search leaves subagent sessions out; a deep one marks their hits with the parent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-ui-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let st = Store.new(dir.join("cache/index.db")?, fixture_roots())
+        defer Store.close(move st)
+        let s = State {}
+        st.refresh(mut s)
+        s.pending.push(.Sessions)
+        let _ = st.serve(mut s)
+        // Only the fixture's subagent file holds "zebraquokka".
+        s.query = "zebraquokka"
+        s.run_search()
+        let _ = st.serve(mut s)
+        assert s.hits.is_empty()
+        s.toggle_depth()
+        let _ = st.serve(mut s)
+        assert s.deep
+        assert !s.hits.is_empty()
+        for h in s.hits {
+            assert h.session != CLAUDE_SID
+            assert !h.parent.is_empty() && CLAUDE_SID.starts_with(h.parent)
+        }
+    }
+}
+
 test "with the writer lock held elsewhere the store reads the cache read-only" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("th-ui-store")?

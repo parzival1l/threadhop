@@ -159,6 +159,25 @@ test "slash and Cmd+F open the search modal, typing searches, enter opens the hi
     assert s.session_id() == "bbbbbbbb-2"
 }
 
+test "S, and tab or a click in the search modal, switch search depth" {
+    let s = app_state()
+    let w = ui.Scene.open<Msg>(64, 1360.0, 840.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    key_mods(mut w, mut s, ch('S'), ui.Mods { shift: true })
+    assert s.deep
+    key(mut w, mut s, ch('/'))
+    assert s.search_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    key(mut w, mut s, .Tab)
+    assert !s.deep
+    assert s.search_open && s.focus == .Results
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert click(mut w, mut s, ui.key("root").child("body").child("search").child("panel").child("qrow").child("depth"))
+    assert s.deep
+}
+
 test "question mark opens the help overlay and escape closes it" {
     let s = app_state()
     let w = ui.Scene.open<Msg>(64, 1360.0, 840.0)
