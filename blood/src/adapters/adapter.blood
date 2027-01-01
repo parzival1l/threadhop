@@ -32,6 +32,21 @@ namespace threadhop.adapters
 // - Tool calls: `text` is a one-line abbreviation, "\n", then the input as JSON. Shell
 //   tools abbreviate as "$ <command>". `paths` lists the files the input names.
 // - Tool results: `call_id` is the call's ID; `tool` may stay empty (the index fills it).
+// - A database whose tables match no known layout fails with
+//   `IoKind.Other { code: SCHEMA_UNKNOWN }`; a locked one with `IoKind.WouldBlock`.
+
+/// The `IoKind.Other` code of a source whose schema the adapter does not know.
+pub const SCHEMA_UNKNOWN: i32 = -1001
+
+/// How a refresh names a source it could not read.
+pub fn read_error(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Other { code } => if code == SCHEMA_UNKNOWN { return "schema unknown" },
+        .WouldBlock => return "database locked",
+        _ => (),
+    }
+    "cannot read (${kind})"
+}
 
 /// What the index knows about a source when it asks the adapter to read it.
 pub struct Source {

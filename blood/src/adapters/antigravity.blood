@@ -16,7 +16,8 @@ namespace threadhop.adapters.antigravity
 //   Each `args` value is a JSON-encoded string and is decoded. Calls have no ID in the JSONL, so
 //   each gets `s<step>.<k>`.
 // - `GENERIC` lines are tool results, matched to the open calls of the last planner step by
-//   position. The error flag is `status == "ERROR"` or a non-empty `error`.
+//   position. The error flag is `status == "ERROR"`, a non-empty `error`, or a nonzero
+//   `exit_code` (agy 1.6.x puts the command's exit status there and leaves `status` DONE).
 // - `ERROR_MESSAGE` is an error tool result: it answers the next open call, or stands alone
 //   (no call ID) when no call is open, so the error stays readable and searchable. A `GENERIC`
 //   line with no open call is kept the same way.
@@ -308,6 +309,12 @@ fn is_blank(line: [u8]) -> bool {
 }
 
 /// A string field, or "" when missing, null or not a string.
+/// `exit_code` as a number, or 0 when missing, null or not a number.
+fn exit_code(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    let .Some(v) = c.opt_field("exit_code")? else { return 0 }
+    if v.kind()? == .Number { v.as_i64()? } else { 0 }
+}
+
 fn str_field(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
     let .Some(v) = c.opt_field(key)? else { return "" }
     if v.kind()? == .Str { v.as_str()? } else { "" }
@@ -384,7 +391,7 @@ fn handle_record(line: [u8], step: i64, mut st: State, mut out: Out) -> bool fai
         session: sid,
         kind: .ToolResult,
         ts,
-        is_error: ty == "ERROR_MESSAGE" || status == "ERROR" || !err.is_empty(),
+        is_error: ty == "ERROR_MESSAGE" || status == "ERROR" || !err.is_empty() || exit_code(c)? != 0,
         call_id,
         text,
     })

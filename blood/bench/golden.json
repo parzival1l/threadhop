@@ -845,7 +845,7 @@
         "result": 8,
         "is_error": false
       },
-      "error_signal": "tool part state.status='error'"
+      "error_signal": "v1 bash part state.status='completed' with metadata.exit=1"
     },
     {
       "harness": "antigravity",
@@ -862,7 +862,7 @@
         "result": 8,
         "is_error": false
       },
-      "error_signal": "GENERIC status='ERROR' and non-empty error"
+      "error_signal": "agy 1.6 GENERIC exit_code=1 with status='DONE'"
     }
   ],
   "absent_terms": [
@@ -892,6 +892,16 @@
       "where": "meta_line"
     },
     {
+      "term": "bramblequist",
+      "harness": "claude",
+      "where": "task_notification"
+    },
+    {
+      "term": "snarfletide",
+      "harness": "claude",
+      "where": "api_request_blob"
+    },
+    {
       "term": "trelliswamp",
       "harness": "codex",
       "where": "developer_message"
@@ -914,12 +924,12 @@
     {
       "term": "dandertome",
       "harness": "opencode",
-      "where": "synthetic_message"
+      "where": "synthetic_part"
     },
     {
       "term": "flummoxite",
       "harness": "opencode",
-      "where": "system_message"
+      "where": "compaction_summary"
     },
     {
       "term": "plovercask",

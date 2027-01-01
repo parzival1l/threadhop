@@ -1,0 +1,228 @@
+namespace threadhop.adapters
+
+// Facts about `tests/fixtures/real/`: history the real CLIs wrote (Claude Code 2.1.358, Codex
+// 0.180.0, OpenCode 1.19.6, agy 1.6.7) against a scripted fake model; see its make_fixtures.py.
+// Prompt `x` of harness `h` holds the word pq<h>x; its replies rq<h>x, its thinking tq<h>x;
+// subagent text sq<h>…. Every main session got prompts a, b, c, d (calc) or e, f (notes).
+
+const REAL: str = "tests/fixtures/real"
+
+struct RealSession {
+    id: str
+    harness: threadhop.model.Harness
+    word: str
+    dir: str
+    letters: str
+}
+
+fn real_sessions() -> Vec<RealSession> {
+    [
+        RealSession { id: "11111111-1111-4111-8111-111111111111", harness: .Claude, word: "claude", dir: "claude-calc", letters: "abcd" },
+        RealSession { id: "22222222-2222-4222-8222-222222222222", harness: .Claude, word: "claude", dir: "claude-notes", letters: "ef" },
+        RealSession { id: "01a2cf6b-7883-7163-96fc-1b19c9be9392", harness: .Codex, word: "codex", dir: "codex-calc", letters: "abcd" },
+        RealSession { id: "01a2cf6c-8990-7061-bbb6-0f4445e5c06a", harness: .Codex, word: "codex", dir: "codex-notes", letters: "ef" },
+        RealSession { id: "ses_d3092f8b4ffeZcndMVojP8cElF", harness: .Opencode, word: "opencode", dir: "opencode-calc", letters: "abcd" },
+        RealSession { id: "ses_d30925588ffe6X1ZfzCaeS64gt", harness: .Opencode, word: "opencode", dir: "opencode-notes", letters: "ef" },
+        RealSession { id: "2beee71b-f985-4f0d-8760-2e94c8691ea0", harness: .Antigravity, word: "antigrav", dir: "agy-calc", letters: "abcd" },
+        RealSession { id: "11eef227-a69a-4501-b549-b79dcaaf2abf", harness: .Antigravity, word: "antigrav", dir: "agy-notes", letters: "ef" },
+    ]
+}
+
+/// Subagent sessions that have their own files or rows; none may be indexed.
+const REAL_SUBAGENTS: [str; 5] = ["01a2cf6c-a804-7e62-abab-ea295297fb51", "ses_d30928e5affeh8IU59WlYWqyNV", "ses_d30923a68ffewYGWL8dh8glfF4", "ecc8ef21-cbc7-491c-ab51-c0c076fa72c9", "2e5c4dae-0b38-43cf-bd10-3f7bf2173f90"]
+
+/// The prompt as the harness stored it. `opencode run` quotes an argument holding a space
+/// (packages/opencode/src/cli/cmd/run.ts @ v1.19.6), so OpenCode's prompts carry the quotes.
+fn real_prompt(s: RealSession, letter: str) -> str {
+    let w = "pq${s.word}${letter}"
+    let t = if letter == "a" { "Explain what add does in calc.py. ${w}" }
+        else if letter == "b" { "Fix the bug so test_calc.py passes. ${w}" }
+        else if letter == "c" { "Ask a subagent to review calc.py. ${w}" }
+        else if letter == "d" { "Summarize what we changed. ${w}" }
+        else if letter == "e" { "List files here. ${w}" }
+        else { "Have a subagent count lines in notes.txt, wait for it. ${w}" }
+    if s.harness == .Opencode { "\"${t}\"" } else { t }
+}
+
+fn shell_tool(h: threadhop.model.Harness) -> str {
+    match h { .Claude => "Bash", .Codex => "exec_command", .Opencode => "bash", .Antigravity => "run_command" }
+}
+
+fn edit_tool(h: threadhop.model.Harness) -> str {
+    match h { .Claude => "Edit", .Codex => "apply_patch", .Opencode => "edit", .Antigravity => "edit_file" }
+}
+
+/// Copies the OpenCode fixture `name` (with `-wal` when `wal`) into `dir/opencode/`, so no
+/// reader ever opens a database inside the repository.
+fn copy_opencode(dir: std.r#test.TempDir, from: str, wal: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = dir.join("opencode")?
+    std.sys.Fs.make_dir_all(root)?
+    let _ = std.sys.Fs.copy_file("${from}/opencode.db", "${root}/opencode.db")?
+    if wal { let _ = std.sys.Fs.copy_file("${from}/opencode.db-wal", "${root}/opencode.db-wal")? }
+    root
+}
+
+fn real_roots(opencode: str) -> threadhop.index.Roots {
+    threadhop.index.Roots { claude: "${REAL}/claude", codex: "${REAL}/codex", opencode: opencode.clone(), antigravity: "${REAL}/antigravity" }
+}
+
+fn kind_list(evs: [threadhop.model.Event]) -> str {
+    let names: Vec<str> = []
+    for e in evs { names.push(e.kind.name()) }
+    std.text.join(names, " ")
+}
+
+fn in_turn(evs: [threadhop.model.Event], turn: u64) -> Vec<threadhop.model.Event> {
+    let out: Vec<threadhop.model.Event> = []
+    for e in evs { if e.turn == turn { out.push(e.clone()) } }
+    out
+}
+
+test "real history: turns, prompts, replies, ✗→✓, paths; subagents, injected context and skips absent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-real")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ix = threadhop.index.Index.open(dir.join("cache/index.db")?)?
+        defer threadhop.index.Index.close(move ix)
+        let r = ix.refresh(real_roots(copy_opencode(dir, "${REAL}/opencode", false)?))?
+        assert r.errors.len() == 0
+        // Every record is either read or known to carry nothing: none counts as skipped.
+        assert r.skipped == 0
+        assert ix.count("SELECT coalesce(sum(skipped), 0) FROM sources")? == 0
+        assert ix.count("SELECT count(*) FROM sessions")? == 8
+        for sub in REAL_SUBAGENTS { assert ix.session(sub)?.is_none() }
+
+        for s in real_sessions() {
+            let sess = match ix.session(s.id)? { .Some(x) => x, .None => { assert false; continue } }
+            assert sess.harness == s.harness
+            assert sess.cwd == "/tmp/th-real/work/${s.dir}"
+            // One turn per prompt sent: no task notification or subagent text opened a turn.
+            assert sess.turn_count == s.letters.len()
+            let evs = ix.session_events(s.id)?
+            let prompts: u64 = 0
+            for e in evs { if e.kind == .Prompt { prompts += 1 } }
+            assert prompts == s.letters.len()
+            for i in 0..s.letters.len() {
+                let letter = s.letters[i..i + 1].clone()
+                let n = i + 1
+                let turn = in_turn(evs.view_of(), n)
+                assert turn[0].kind == .Prompt
+                assert turn[0].n == 1
+                assert turn[0].text == real_prompt(s, letter)
+                let replied = false
+                let thought = false
+                for e in turn {
+                    if e.kind == .Reply && e.text.contains("rq${s.word}${letter}") { replied = true }
+                    if e.kind == .Thinking && e.text.contains("tq${s.word}${letter}") { thought = true }
+                }
+                assert replied
+                assert thought == (letter == "a" || letter == "b")
+            }
+            if s.letters == "abcd" {
+                assert kind_list(in_turn(evs.view_of(), 1).view_of()) == "prompt thinking tool_call tool_result reply"
+                let t2 = in_turn(evs.view_of(), 2)
+                assert kind_list(t2.view_of()) == "prompt thinking tool_call tool_result tool_call tool_result tool_call tool_result tool_call tool_result reply"
+                // The test run fails, then passes after the edit.
+                let outcomes: Vec<bool> = []
+                let test_calls: Vec<str> = []
+                let edited = false
+                for e in t2 {
+                    if e.kind == .ToolCall && e.tool == shell_tool(s.harness) && e.headline().contains("python3 test_calc.py") { test_calls.push(e.call_id.clone()) }
+                    if e.kind == .ToolResult && test_calls.contains(e.call_id) { outcomes.push(e.is_error) }
+                    if e.kind == .ToolCall && e.tool == edit_tool(s.harness) {
+                        let named = false
+                        for p in e.paths { if p.ends_with("/tmp/th-real/work/${s.dir}/calc.py") || p == "calc.py" { named = true } }
+                        assert named
+                        assert e.text.contains("return a + b")
+                        edited = true
+                    }
+                }
+                assert edited
+                assert outcomes.len() == 2
+                assert outcomes[0]
+                assert !outcomes[1]
+                let turns = ix.turns(s.id)?
+                assert turns[1].outline_line.contains("✗→✓")
+                assert turns[1].outline_line.contains(edit_tool(s.harness))
+            }
+            for e in evs {
+                for bad in ["agentsmdsecretword", "claudemdsecretword", "sq${s.word}z", "sq${s.word}u", "task-notification", "skills_instructions", "model_switch", "subagent_notification", "ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"] {
+                    assert !e.text.contains(bad)
+                }
+                if e.kind == .Prompt {
+                    for sub in ["x", "y", "w", "v"] { assert !e.text.contains("sq${s.word}${sub}") }
+                }
+            }
+        }
+    }
+}
+
+fn turn_count(mut ix: threadhop.index.Index, id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    match ix.session(id)? { .Some(x) => x.turn_count, .None => 0 }
+}
+
+/// The bytes of `path` up to the start of the first line holding `word`.
+fn prefix_before(path: str, word: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let at = match try text.find(word) { .Ok(i) => i, .Err(_) => text.len() }
+    let start = at
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    text[0..start].clone()
+}
+
+test "real history: the next prompt appends one turn and leaves older addresses alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("th-real")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // The calc session of each harness, cut before prompt d (as it was before the CLI ran it).
+        let claude_rel = "-tmp-th-real-work-claude-calc/11111111-1111-4111-8111-111111111111.jsonl"
+        let codex_rel = "2027/01/01/rollout-2027-01-01T04-04-16-01a2cf6b-7883-7163-96fc-1b19c9be9392.jsonl"
+        let agy_rel = "antigravity-cli/brain/2beee71b-f985-4f0d-8760-2e94c8691ea0/.system_generated/logs/transcript_full.jsonl"
+        let files = [
+            ("${REAL}/claude/${claude_rel}", dir.join("claude/${claude_rel}")?, "pqclauded"),
+            ("${REAL}/codex/${codex_rel}", dir.join("codex/${codex_rel}")?, "pqcodexd"),
+            ("${REAL}/antigravity/${agy_rel}", dir.join("agy/${agy_rel}")?, "pqantigravd"),
+        ]
+        for f in files {
+            std.sys.Fs.make_dir_all(std.path.parent(f.1)?)?
+            std.sys.write_text(f.1, prefix_before(f.0, f.2)?)?
+        }
+        let _ = std.sys.Fs.copy_file("${REAL}/antigravity/antigravity-cli/conversation_summaries.db", dir.join("agy/antigravity-cli/conversation_summaries.db")?)?
+        // OpenCode: the main file holds the state before prompt d; its -wal adds prompt d.
+        let oc = copy_opencode(dir, "${REAL}/opencode/wal", false)?
+        let roots = threadhop.index.Roots { claude: dir.join("claude")?, codex: dir.join("codex")?, opencode: oc.clone(), antigravity: dir.join("agy")? }
+        let ix = threadhop.index.Index.open(dir.join("cache/index.db")?)?
+        defer threadhop.index.Index.close(move ix)
+        let r1 = ix.refresh(roots)?
+        assert r1.errors.len() == 0
+        let calc: Vec<RealSession> = []
+        for s in real_sessions() { if s.letters == "abcd" { calc.push(s.clone()) } }
+        let before: Vec<Vec<threadhop.model.Event>> = []
+        for s in calc {
+            assert turn_count(mut ix, s.id)? == 3
+            before.push(ix.session_events(s.id)?)
+        }
+        for f in files { let _ = std.sys.Fs.copy_file(f.0, f.1)? }
+        let _ = std.sys.Fs.copy_file("${REAL}/opencode/wal/opencode.db-wal", "${oc}/opencode.db-wal")?
+        let r2 = ix.refresh(roots)?
+        assert r2.errors.len() == 0
+        assert r2.skipped == 0
+        for i in 0..calc.len() {
+            let s = calc[i]
+            assert turn_count(mut ix, s.id)? == 4
+            let after = ix.session_events(s.id)?
+            let old = before[i]
+            assert after.len() > old.len()
+            for k in 0..old.len() {
+                assert after[k].turn == old[k].turn
+                assert after[k].n == old[k].n
+                assert after[k].kind == old[k].kind
+                assert after[k].text == old[k].text
+                assert after[k].is_error == old[k].is_error
+            }
+            let t4 = in_turn(after.view_of(), 4)
+            assert t4[0].kind == .Prompt
+            assert t4[0].text == real_prompt(s, "d")
+        }
+    }
+}

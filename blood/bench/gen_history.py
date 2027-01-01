@@ -2,7 +2,8 @@
 """Synthetic coding-agent history for ThreadHop benchmarks and end-to-end tests.
 
 Writes realistic history in the real on-disk shapes of Claude Code, Codex CLI,
-OpenCode (v2 SQLite) and Antigravity into a fake HOME. Stdlib only.
+OpenCode (SQLite: release v1 tables, plus a v2 pre-release DB) and Antigravity into a fake
+HOME. Stdlib only.
 
     python3 blood/bench/gen_history.py --home /tmp/th-home --events 300000 [--seed 1]
         [--harness claude,codex,opencode,antigravity] [--golden] [--end 2026-12-31T00:00:00Z]
@@ -622,15 +623,23 @@ def set_flags(rng, s: Session) -> None:
     h, f = s.harness, s.flags
     if h == "claude":
         f.update(summary=rng.random() < 0.4, sidechain=rng.random() < 0.1, reminders=rng.random() < 0.5,
-                 version=rng.choice(["2.0.76", "2.1.3", "2.1.12"]), model=rng.choice(["claude-opus-4-5-20251101", "claude-sonnet-4-5-20250929"]))
+                 version=rng.choice(["2.0.76", "2.1.12", "2.1.310", "2.1.358"]), model=rng.choice(["claude-opus-4-5-20251101", "claude-sonnet-4-5-20250929"]))
+        # 2.1.3xx writes api-request*, call-started, cost-state, tools-used, mode, atis-latch and ai-title
+        # records, and an async subagent's <task-notification> as a system-originated user line.
+        f.update(records=f["version"] >= "2.1.3", notify=rng.random() < 0.5)
     elif h == "codex":
         f.update(legacy=rng.random() < 0.7, ids=rng.random() < 0.6, phase=rng.random() < 0.75,
                  version=rng.choice(["0.98.0", "0.120.0", "0.160.0"]), model=rng.choice(["gpt-5.5-codex", "gpt-5.2-codex", "gpt-5.5"]))
     elif h == "opencode":
-        f.update(inline=rng.random() < 0.25, provider=rng.choice([("anthropic", "claude-sonnet-4-5"), ("openai", "gpt-5.2"), ("opencode", "big-pickle")]))
+        # Most sessions come from a release (v1 tables in opencode.db); some from the v2 pre-release
+        # (opencode-next.db), split into session_part or inline.
+        f.update(inline=rng.random() < 0.25, provider=rng.choice([("anthropic", "claude-sonnet-4-5"), ("openai", "gpt-5.2"), ("opencode", "big-pickle")]),
+                 v2=rng.random() < 0.2)
     else:
         f.update(linux=rng.random() < 0.5, artifacts=rng.random() < 0.4, sdk_hook=rng.random() < 0.1,
                  model=rng.choice(["gemini-4-carbon-high", "gemini-4-neon-high", "gemini-3-pro"]), cli=rng.random() < 0.05)
+        # agy 1.6.x: run_command results carry `exit_code`; a failed command stays status DONE.
+        f.update(v16=rng.random() < 0.5)
 
 
 def gen_sessions(rng, harness: str, projects, budget: int, end: int):
@@ -683,9 +692,10 @@ GOLDEN_TERMS = {
 GOLDEN_SHARED = "hollowbriar"
 GOLDEN_DECOYS = {
     "claude": {"system_reminder": "plinthquor", "sidechain": "wobbleskite", "subagent_file": "gnarlpith",
-               "legacy_agent_file": "spindrooke", "meta_line": "crumplevat"},
+               "legacy_agent_file": "spindrooke", "meta_line": "crumplevat", "task_notification": "bramblequist",
+               "api_request_blob": "snarfletide"},
     "codex": {"developer_message": "trelliswamp", "environment_context": "voxelbraid", "subagent_rollout": "murgleflint"},
-    "opencode": {"subagent_session": "quillborrow", "synthetic_message": "dandertome", "system_message": "flummoxite"},
+    "opencode": {"subagent_session": "quillborrow", "synthetic_part": "dandertome", "compaction_summary": "flummoxite"},
     "antigravity": {"additional_metadata": "plovercask", "system_message": "grizzleform", "subagent_conversation": "wombleflax",
                     "backup_only_conversation": "snickerbane", "sdk_hook": "tarnquibble"},
 }
@@ -767,17 +777,17 @@ def golden_sessions(harness: str, end: int):
         set_flags(random.Random(f"golden-flags:{harness}:{s.golden}"), s)
     # Pin variants so golden sessions are written the same way every time.
     if harness == "claude":
-        sa.flags.update(summary=True, sidechain=True, reminders=False)
-        sb.flags.update(summary=False, sidechain=False, reminders=False)
+        sa.flags.update(summary=True, sidechain=True, reminders=False, version="2.1.358", records=True, notify=True)
+        sb.flags.update(summary=False, sidechain=False, reminders=False, version="2.1.12", records=False, notify=False)
     elif harness == "codex":
         sa.flags.update(legacy=True, ids=True, phase=True)
         sb.flags.update(legacy=False, ids=False, phase=False)
     elif harness == "opencode":
-        sa.flags.update(inline=False)
-        sb.flags.update(inline=True)
+        sa.flags.update(v2=False, inline=False)
+        sb.flags.update(v2=True, inline=True)
     else:
-        sa.flags.update(linux=True, artifacts=True, sdk_hook=True, cli=False)
-        sb.flags.update(linux=False, artifacts=False, sdk_hook=False, cli=False)
+        sa.flags.update(linux=True, artifacts=True, sdk_hook=True, cli=False, v16=True)
+        sb.flags.update(linux=False, artifacts=False, sdk_hook=False, cli=False, v16=False)
     sa.decoys = dict(GOLDEN_DECOYS[harness])
     sub_turn = Turn(a0 + 60_000, f"List the callers of mergeSplit; mention {GOLDEN_DECOYS[harness].get('subagent_file') or GOLDEN_DECOYS[harness].get('subagent_rollout') or GOLDEN_DECOYS[harness].get('subagent_session') or GOLDEN_DECOYS[harness].get('subagent_conversation')}.",
                     [Step(a0 + 65_000, reply="mergeSplit is called from reconcile.go only.")])
@@ -831,7 +841,8 @@ def golden_manifest(sessions_by_h, extras, end_iso):
                       "fail": {"call": fp["event"], "result": fp["event"] + 1, "is_error": True},
                       "pass": {"call": pp["event"], "result": pp["event"] + 1, "is_error": False},
                       "error_signal": {"claude": "tool_result.is_error=true", "codex": "output text 'Process exited with code 1' (no structured flag)",
-                                       "opencode": "tool part state.status='error'", "antigravity": "GENERIC status='ERROR' and non-empty error"}[h]})
+                                       "opencode": "v1 bash part state.status='completed' with metadata.exit=1",
+                                       "antigravity": "agy 1.6 GENERIC exit_code=1 with status='DONE'"}[h]})
         for where, term in GOLDEN_DECOYS[h].items():
             absent.append({"term": term, "harness": h, "where": where})
     return {
@@ -898,7 +909,21 @@ def claude_lines(s: Session, rng, agent_id: str = "") -> list:
                                    "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 4, "output_tokens": 30}},
                        "uuid": u, "timestamp": iso_ms(ts)}))
 
+    records = f.get("records")
+
+    def record(typ, **fields):
+        out.append(jl({"type": typ, **fields, "sessionId": s.id}))
+
+    if records and not side:
+        record("mode", mode="normal")
+        record("atis-latch", atis="")
     for ti, turn in enumerate(s.turns, 1):
+        if records and not side:
+            out.append(jl({"type": "queue-operation", "operation": "enqueue", "timestamp": iso_ms(turn.ts - 5), "sessionId": s.id, "content": turn.prompt}))
+            if ti == 1:
+                record("api-request-route", provider="firstParty", credential="oauth")
+                record("api-request-shape", shapeHash=rid(rng, 64, "0123456789abcdef"), timestamp=iso_ms(turn.ts),
+                       version=f["version"], shape={"system": [{"type": "text", "text": "You are Claude Code."}], "tools": ["Bash", "Read", "Edit"]})
         if not side and rng.random() < 0.3:
             out.append(jl({"type": "file-history-snapshot", "messageId": uuid4(rng),
                            "snapshot": {"messageId": uuid4(rng), "trackedFileBackups": {}, "timestamp": iso_ms(turn.ts)}, "isSnapshotUpdate": False}))
@@ -919,6 +944,13 @@ def claude_lines(s: Session, rng, agent_id: str = "") -> list:
         emit("user", {"role": "user", "content": content}, turn.ts)
         for si, st in enumerate(turn.steps):
             mid, req, ts = "msg_01" + rid(rng, 22), None, st.ts
+            if records and not side:
+                blob = s.decoys.get("api_request_blob") if ti == 1 and si == 0 else None
+                rq = uuid4(rng)
+                record("api-request", id=rq, timestamp=iso_ms(ts - 100), version=f["version"], querySource="repl_main_thread",
+                       params={"model": f["model"], "max_tokens": 32000})
+                record("api-request-blob", hash=rid(rng, 64, "0123456789abcdef"),
+                       message={"role": "user", "content": [{"type": "text", "text": f"<system-reminder>\nContext for the request. {blob or TEXT.words(rng, 6)}\n</system-reminder>"}]})
             if st.thinking:
                 assistant(mid, req, {"type": "thinking", "thinking": st.thinking, "signature": "Eq" + rid(rng, 120)}, ts)
                 ts += 400
@@ -942,6 +974,9 @@ def claude_lines(s: Session, rng, agent_id: str = "") -> list:
             tid = "toolu_01" + rid(rng, 22)
             name, inp, tur = claude_tool(tl, p, rng)
             assistant(mid, req, {"type": "tool_use", "id": tid, "name": name, "input": inp}, ts)
+            if records and not side:
+                record("call-started", timestamp=iso_ms(ts + 10), toolUseId=tid, name=name, input=inp)
+                record("tools-used", tools=[name])
             ts += 800
             if tl.result is None:
                 emit("user", {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}, ts)
@@ -955,6 +990,22 @@ def claude_lines(s: Session, rng, agent_id: str = "") -> list:
             elif rng.random() < 0.2:
                 block["content"] = [{"type": "text", "text": text}]
             emit("user", {"role": "user", "content": [block]}, ts, toolUseResult=(f"Error: {tl.result}" if tl.is_error else tur))
+        if records and not side:
+            record("cost-state", totalCostUSD=round(rng.random(), 4), totalAPIDuration=rng.randrange(500, 90000), totalLinesAdded=0, totalLinesRemoved=0)
+            out.append(jl({"type": "last-prompt", "lastPrompt": turn.prompt, "leafUuid": state["prev"], "sessionId": s.id}))
+            if ti == 1:
+                record("ai-title", aiTitle=s.title or turn.prompt.split("\n")[0][:60])
+            # An async subagent that finished after the turn: Claude Code writes its
+            # notification as a user line the model answers, but nobody typed it.
+            task = next((st.tool for st in turn.steps if st.tool is not None and st.tool.op == "task"), None)
+            note = s.decoys.get("task_notification") if ti == 1 else None
+            if note or (f.get("notify") and task is not None):
+                aid = rid(rng, 17, "0123456789abcdef")
+                result = f"Review done. {note}" if note else (task.result or TEXT.words(rng, 8))
+                emit("user", {"role": "user", "content": f"<task-notification>\n<task-id>{aid}</task-id>\n<status>completed</status>\n"
+                              f"<summary>Agent \"{(task.desc if task else 'Review')}\" finished</summary>\n<result>{result}</result>\n</task-notification>"},
+                     turn.end_ts() + 10, origin={"kind": "task-notification", "producer": "session-task"}, promptSource="system",
+                     turnOrigin="task_notification")
     return out
 
 
@@ -1195,6 +1246,93 @@ def write_codex(home: str, sessions, rng, stats) -> None:
 # DDL copied from anomalyco/opencode dev @ 01ee7cf7 packages/core/src/database/schema.gen.ts
 # ---------------------------------------------------------------------------
 
+# OpenCode releases (1.18 to 1.19.6, and the dev npm channel): `session`, `message` and `part`
+# from packages/core/src/session/sql.ts @ v1.19.6, as the real opencode.db has them.
+# `session_message` exists there too but stays empty.
+OPENCODE_V1_DDL = [
+    """CREATE TABLE `project` (
+  `id` text PRIMARY KEY,
+  `worktree` text NOT NULL,
+  `vcs` text,
+  `name` text,
+  `icon_url` text,
+  `icon_url_override` text,
+  `icon_color` text,
+  `time_created` integer NOT NULL,
+  `time_updated` integer NOT NULL,
+  `time_initialized` integer,
+  `sandboxes` text NOT NULL,
+  `commands` text
+)""",
+    """CREATE TABLE `session` (
+  `id` text PRIMARY KEY,
+  `project_id` text NOT NULL,
+  `workspace_id` text,
+  `parent_id` text,
+  `slug` text NOT NULL,
+  `directory` text NOT NULL,
+  `path` text,
+  `title` text NOT NULL,
+  `version` text NOT NULL,
+  `share_url` text,
+  `summary_additions` integer,
+  `summary_deletions` integer,
+  `summary_files` integer,
+  `summary_diffs` text,
+  `metadata` text,
+  `cost` real DEFAULT 0 NOT NULL,
+  `tokens_input` integer DEFAULT 0 NOT NULL,
+  `tokens_output` integer DEFAULT 0 NOT NULL,
+  `tokens_reasoning` integer DEFAULT 0 NOT NULL,
+  `tokens_cache_read` integer DEFAULT 0 NOT NULL,
+  `tokens_cache_write` integer DEFAULT 0 NOT NULL,
+  `revert` text,
+  `permission` text,
+  `agent` text,
+  `model` text,
+  `time_created` integer NOT NULL,
+  `time_updated` integer NOT NULL,
+  `time_compacting` integer,
+  `time_archived` integer,
+  CONSTRAINT `fk_session_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
+)""",
+    """CREATE TABLE `message` (
+  `id` text PRIMARY KEY,
+  `session_id` text NOT NULL,
+  `time_created` integer NOT NULL,
+  `time_updated` integer NOT NULL,
+  `data` text NOT NULL,
+  CONSTRAINT `fk_message_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE
+)""",
+    """CREATE TABLE `part` (
+  `id` text PRIMARY KEY,
+  `message_id` text NOT NULL,
+  `session_id` text NOT NULL,
+  `time_created` integer NOT NULL,
+  `time_updated` integer NOT NULL,
+  `data` text NOT NULL,
+  CONSTRAINT `fk_part_message_id_message_id_fk` FOREIGN KEY (`message_id`) REFERENCES `message`(`id`) ON DELETE CASCADE
+)""",
+    """CREATE TABLE `session_message` (
+  `id` text PRIMARY KEY,
+  `session_id` text NOT NULL,
+  `type` text NOT NULL,
+  `seq` integer NOT NULL,
+  `time_created` integer NOT NULL,
+  `time_updated` integer NOT NULL,
+  `data` text NOT NULL,
+  CONSTRAINT `fk_session_message_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE
+)""",
+    "CREATE INDEX `message_session_time_created_id_idx` ON `message` (`session_id`,`time_created`,`id`)",
+    "CREATE INDEX `part_message_id_id_idx` ON `part` (`message_id`,`id`)",
+    "CREATE INDEX `part_session_idx` ON `part` (`session_id`)",
+    "CREATE UNIQUE INDEX `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`)",
+    "CREATE INDEX `session_parent_idx` ON `session` (`parent_id`)",
+    "CREATE INDEX `session_project_idx` ON `session` (`project_id`)",
+    "CREATE INDEX `session_workspace_idx` ON `session` (`workspace_id`)",
+]
+
+# The v2 layout (`v2` branch, unreleased `dev`, pre-release `opencode-next.db`).
 OPENCODE_DDL = [
     """CREATE TABLE `project` (
   `id` text PRIMARY KEY,
@@ -1327,6 +1465,101 @@ class OpenCodeRows:
         self.sessions, self.messages, self.parts = [], [], []
 
 
+def opencode_v1_tool_part(tl: Tool, cid: str, ts: int, rng) -> dict:
+    """A v1 `part.data` tool part: {type, tool, callID, state}. A failed shell command is
+    status `completed` with a nonzero `metadata.exit`, as OpenCode 1.19.6 stores it."""
+    v2 = opencode_tool_part(tl, cid, ts, rng)
+    name, inp = v2["name"], v2["state"]["input"]
+    if tl.result is None:
+        state = {"status": "running", "input": inp, "title": tl.desc or name, "metadata": {}, "time": {"start": ts}}
+    elif name == "bash":
+        out = tl.result or ""
+        state = {"status": "completed", "input": inp, "output": out, "title": tl.cmd,
+                 "metadata": {"output": out, "exit": tl.exit if tl.is_error else 0, "truncated": False},
+                 "time": {"start": ts + 50, "end": ts + 700}}
+    elif tl.is_error:
+        state = {"status": "error", "input": inp, "error": tl.result or "Error", "time": {"start": ts + 50, "end": ts + 700}}
+    else:
+        out = tl.result or "(no output)"
+        meta = {"preview": out[:200], "truncated": False} if name == "read" else {"truncated": False}
+        state = {"status": "completed", "input": inp, "output": out, "title": tl.path or tl.desc or name, "metadata": meta,
+                 "time": {"start": ts + 50, "end": ts + 700}}
+    return {"type": "tool", "tool": name, "callID": cid, "state": state}
+
+
+def opencode_v1_rows(s: Session, rng, project_ids, rows: OpenCodeRows, parent: str = "") -> None:
+    """Rows of the release layout: one `message` per user prompt and per assistant step, its
+    content in `part` rows (step-start, reasoning, text, tool, step-finish), ordered by ID."""
+    f, p = s.flags, s.project
+    provider, model = f["provider"]
+    tok = {"in": 0, "out": 0, "cr": 0}
+
+    def message(ts, data, updated):
+        mid = opencode_id("msg", ts, rng, False)
+        rows.messages.append((mid, s.id, ts, updated, DUMPS(data)))
+        return mid
+
+    def part(mid, ts, data, updated=None):
+        rows.parts.append((opencode_id("prt", ts, rng, False), mid, s.id, ts, updated or ts + 2, DUMPS(data)))
+
+    interrupted = False
+    for ti, turn in enumerate(s.turns):
+        user = message(turn.ts, {"role": "user", "time": {"created": turn.ts}, "agent": "build",
+                                 "model": {"providerID": provider, "modelID": model}, "summary": {"diffs": []}}, turn.ts + 1500)
+        part(user, turn.ts + 10, {"type": "text", "text": turn.prompt})
+        # Text OpenCode adds itself (file contents for an @-mention, tool notes): never a prompt.
+        note = s.decoys.get("synthetic_part") if ti == 0 else (TEXT.words(rng, 4) if not s.golden and rng.random() < 0.03 else None)
+        if note:
+            part(user, turn.ts + 11, {"type": "text", "text": f"Called the Read tool with the following input: {note}", "synthetic": True})
+        for st in turn.steps:
+            ts = st.ts
+            tl = st.tool
+            done = ts + 1500
+            inp, outp = rng.randrange(2000, 90000), rng.randrange(20, 1500)
+            tok["in"] += inp; tok["out"] += outp; tok["cr"] += inp // 2
+            tokens = {"total": inp + outp, "input": inp, "output": outp, "reasoning": 0, "cache": {"read": inp // 2, "write": 0}}
+            cost = round(inp * 3e-6 + outp * 1.5e-5, 6)
+            stopped = tl is not None and tl.result is None
+            data = {"parentID": user, "role": "assistant", "mode": "build", "agent": "build", "path": {"cwd": p.cwd, "root": p.cwd},
+                    "cost": cost, "tokens": tokens, "modelID": model, "providerID": provider,
+                    "time": {"created": ts} if stopped else {"created": ts, "completed": done}}
+            if not stopped:
+                data["finish"] = "tool-calls" if tl is not None else "stop"
+            mid = message(ts, data, done)
+            part(mid, ts, {"type": "step-start"})
+            if st.thinking:
+                part(mid, ts + 1, {"type": "reasoning", "text": st.thinking, "time": {"start": ts + 1, "end": ts + 400}}, ts + 400)
+            if st.reply:
+                part(mid, ts + 400, {"type": "text", "text": st.reply, "time": {"start": ts + 400, "end": ts + 480}}, ts + 480)
+            if tl is not None:
+                cid = ("toolu_01" if provider == "anthropic" else "call_") + rid(rng, 22)
+                part(mid, ts + 500, opencode_v1_tool_part(tl, cid, ts + 500, rng), ts + 1200)
+                if tl.sub is not None:
+                    opencode_v1_rows(tl.sub, rng, project_ids, rows, parent=s.id)
+            if stopped:
+                interrupted = True
+                break
+            part(mid, ts + 1400, {"reason": data["finish"], "type": "step-finish", "tokens": tokens, "cost": cost})
+        if interrupted:
+            break
+        if ti == 0 and s.decoys.get("compaction_summary") and len(s.turns) > 1:
+            # A compaction between turns: a user message holding only a compaction part, then the
+            # summary the model wrote (`summary: true`). Neither is a prompt or a reply.
+            ct = turn.end_ts() + 1000
+            cu = message(ct, {"role": "user", "time": {"created": ct}, "agent": "build", "model": {"providerID": provider, "modelID": model}}, ct)
+            part(cu, ct + 1, {"type": "compaction", "auto": True})
+            ca = message(ct + 100, {"parentID": cu, "role": "assistant", "mode": "compaction", "agent": "compaction", "summary": True,
+                                    "path": {"cwd": p.cwd, "root": p.cwd}, "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                                    "modelID": model, "providerID": provider, "time": {"created": ct + 100, "completed": ct + 900}, "finish": "stop"}, ct + 900)
+            part(ca, ct + 200, {"type": "text", "text": f"Summary so far: the reconciler work continues; {s.decoys['compaction_summary']}."}, ct + 900)
+    for sub in s.subagents:
+        opencode_v1_rows(sub, rng, project_ids, rows, parent=s.id)
+    slug = f"{rng.choice(['brave', 'quiet', 'swift', 'lucky', 'calm', 'eager'])}-{rng.choice(['otter', 'comet', 'falcon', 'cedar', 'harbor', 'maple'])}"
+    rows.sessions.append((s.id, project_ids[p.name], parent or None, slug, p.cwd, s.title or f"Subagent: {TEXT.words(rng, 3)}",
+                          "1.19.6", round(tok["in"] * 3e-6 + tok["out"] * 1.5e-5, 4), tok["in"], tok["out"], 0, tok["cr"], 0,
+                          "build", DUMPS({"id": model, "providerID": provider}), s.start, s.end()))
+
+
 def opencode_rows(s: Session, rng, project_ids, rows: OpenCodeRows, parent: str = "") -> None:
     f, p = s.flags, s.project
     provider, model = f["provider"]
@@ -1341,13 +1574,13 @@ def opencode_rows(s: Session, rng, project_ids, rows: OpenCodeRows, parent: str 
 
     outcome = "succeeded"
     for ti, turn in enumerate(s.turns):
-        if ti == 0 and s.decoys.get("system_message"):
-            msg("system", turn.ts - 2, {"text": f"Instructions changed: {s.decoys['system_message']} rules loaded.", "description": "Instructions updated", "time": {"created": turn.ts - 2}})
+        if not s.golden and rng.random() < 0.02:
+            msg("system", turn.ts - 2, {"text": f"Instructions changed: {TEXT.words(rng, 3)} rules loaded.", "description": "Instructions updated", "time": {"created": turn.ts - 2}})
         if not s.golden and rng.random() < 0.02:
             msg("model-switched", turn.ts - 1, {"model": {"id": model, "providerID": provider}, "time": {"created": turn.ts - 1}})
         msg("user", turn.ts, {"text": turn.prompt, "time": {"created": turn.ts}})
-        if ti == 0 and s.decoys.get("synthetic_message"):
-            msg("synthetic", turn.ts + 1, {"text": f"Called the read tool: {s.decoys['synthetic_message']}", "time": {"created": turn.ts + 1}})
+        if not s.golden and rng.random() < 0.02:
+            msg("synthetic", turn.ts + 1, {"text": f"Called the read tool: {TEXT.words(rng, 3)}", "time": {"created": turn.ts + 1}})
         if not s.golden and rng.random() < 0.01:
             msg("shell", turn.ts + 2, {"shellID": "shl_" + rid(rng, 20), "command": "git status --short", "status": "completed", "exit": 0,
                                         "output": " M " + p.file(rng, absolute=False), "time": {"created": turn.ts + 2, "completed": turn.ts + 90}})
@@ -1395,10 +1628,19 @@ def opencode_rows(s: Session, rng, project_ids, rows: OpenCodeRows, parent: str 
 
 
 def write_opencode(home: str, sessions, rng, stats) -> None:
+    """opencode.db (release, v1 tables) for most sessions; opencode-next.db (v2 pre-release) for
+    the sessions flagged v2. Both in WAL mode with the newest sessions in uncheckpointed frames."""
     d = os.path.join(home, ".local", "share", "opencode")
     os.makedirs(d, exist_ok=True)
-    final = os.path.join(d, "opencode.db")
-    build = os.path.join(d, ".build-opencode.db")
+    v1 = [s for s in sessions if not s.flags["v2"]]
+    v2 = [s for s in sessions if s.flags["v2"]]
+    write_opencode_db(os.path.join(d, "opencode.db"), v1, rng, stats, True)
+    if v2:
+        write_opencode_db(os.path.join(d, "opencode-next.db"), v2, rng, stats, False)
+
+
+def write_opencode_db(final: str, sessions, rng, stats, release: bool) -> None:
+    build = os.path.join(os.path.dirname(final), ".build-" + os.path.basename(final))
     for x in (final, build):
         for suf in ("", "-wal", "-shm"):
             if os.path.exists(x + suf):
@@ -1407,30 +1649,43 @@ def write_opencode(home: str, sessions, rng, stats) -> None:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("BEGIN")
-    for ddl in OPENCODE_DDL:
+    for ddl in OPENCODE_V1_DDL if release else OPENCODE_DDL:
         conn.execute(ddl)
     project_ids = {}
     for name in sorted({s.project.name for s in sessions}):
         pid = f"{random.Random('prj:' + name).getrandbits(160):040x}"
         project_ids[name] = pid
-        conn.execute("INSERT INTO project(id, worktree, vcs, name, time_created, time_updated, time_active, sandboxes) VALUES (?,?,?,?,?,?,?,?)",
-                     (pid, f"{USER_HOME}/code/{name}", "git", name, 1767225600000, 1767225600000, 1767225600000, "[]"))
+        if release:
+            conn.execute("INSERT INTO project(id, worktree, vcs, name, time_created, time_updated, sandboxes) VALUES (?,?,?,?,?,?,?)",
+                         (pid, f"{USER_HOME}/code/{name}", "git", name, 1767225600000, 1767225600000, "[]"))
+        else:
+            conn.execute("INSERT INTO project(id, worktree, vcs, name, time_created, time_updated, time_active, sandboxes) VALUES (?,?,?,?,?,?,?,?)",
+                         (pid, f"{USER_HOME}/code/{name}", "git", name, 1767225600000, 1767225600000, 1767225600000, "[]"))
     conn.execute("COMMIT")
     # Golden sessions and the newest ~5% stay in uncheckpointed WAL frames, like a live store.
     ordered = sorted(sessions, key=lambda s: (s.golden is not None, s.start))
     tail = max(1, len(ordered) // 20)
     head_part, tail_part = ordered[:-tail], ordered[-tail:]
-    sess_sql = ("INSERT INTO session_v2(id, project_id, parent_id, slug, directory, title, version, cost, tokens_input, tokens_output, "
-                "tokens_reasoning, tokens_cache_read, tokens_cache_write, agent, model, time_created, time_updated, time_idle, idle_outcome) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    if release:
+        sess_sql = ("INSERT INTO session(id, project_id, parent_id, slug, directory, title, version, cost, tokens_input, tokens_output, "
+                    "tokens_reasoning, tokens_cache_read, tokens_cache_write, agent, model, time_created, time_updated) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    else:
+        sess_sql = ("INSERT INTO session_v2(id, project_id, parent_id, slug, directory, title, version, cost, tokens_input, tokens_output, "
+                    "tokens_reasoning, tokens_cache_read, tokens_cache_write, agent, model, time_created, time_updated, time_idle, idle_outcome) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
     for chunk, checkpoint in ((head_part, True), (tail_part, False)):
         rows = OpenCodeRows()
         for s in chunk:
-            opencode_rows(s, rng, project_ids, rows)
+            (opencode_v1_rows if release else opencode_rows)(s, rng, project_ids, rows)
         conn.execute("BEGIN")
         conn.executemany(sess_sql, rows.sessions)
-        conn.executemany("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)", rows.messages)
-        conn.executemany("INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?)", rows.parts)
+        if release:
+            conn.executemany("INSERT INTO message VALUES (?,?,?,?,?)", rows.messages)
+            conn.executemany("INSERT INTO part VALUES (?,?,?,?,?,?)", rows.parts)
+        else:
+            conn.executemany("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)", rows.messages)
+            conn.executemany("INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?)", rows.parts)
         conn.execute("COMMIT")
         stats.rows += len(rows.messages) + len(rows.parts)
         if checkpoint:
@@ -1567,7 +1822,10 @@ def ag_lines(s: Session, rng, delegated_by: str = ""):
             d.update(model=f["model"], input_tokens=rng.randrange(4000, 120000), cache_read_tokens=rng.randrange(0, 100000),
                      output_tokens=rng.randrange(10, 2000))
             add(d)
-            if tl is not None and tl.result is not None:
+            if tl is not None and tl.result is not None and f.get("v16") and name == "run_command":
+                add({"source": "MODEL", "type": "GENERIC", "status": "DONE", "exit_code": (tl.exit or 1) if tl.is_error else 0,
+                     "created_at": iso_s(st.ts + 1000), "content": tl.result})
+            elif tl is not None and tl.result is not None:
                 g = {"source": "MODEL", "type": "GENERIC", "status": "ERROR" if tl.is_error else "DONE", "created_at": iso_s(st.ts + 1000),
                      "content": tl.result}
                 if tl.is_error:

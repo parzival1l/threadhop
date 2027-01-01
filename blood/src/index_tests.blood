@@ -58,8 +58,8 @@ test "fixture ingest: numbering, merge, tool names, session and skips" {
         defer Index.close(move ix)
         let r = ix.ingest(FIXTURE, .Claude)?
         assert r.status == .Read
-        assert r.skipped == 2
-        assert ix.skipped(FIXTURE)? == 2
+        assert r.skipped == 1
+        assert ix.skipped(FIXTURE)? == 1
         let evs = ix.session_events(SID)?
         let s = sigs(evs.view_of())
         assert s.len() == 17
@@ -170,8 +170,8 @@ test "incremental ingest at every line split equals one full ingest" {
             assert second.status == .Read
             assert got == want
             assert got_turns == want_turns
-            assert skipped == 2
-            assert first.skipped + second.skipped == 2
+            assert skipped == 1
+            assert first.skipped + second.skipped == 1
             // Earlier events keep their addresses (merged text may only grow).
             for i in 0..before.len() {
                 let head = before[i]
