@@ -2,7 +2,8 @@
 
 Blood package for the read-only session-search MCP server. `SPEC.md` is the contract; tick its Build Plan step when done.
 
-- Toolchain: Blood 0.0.28 (`toolchain:` in `package.blood`). Binary: `~/.blood/bin/blood` (add `~/.blood/bin` to `PATH`).
+- Toolchain: Blood 0.0.30 (`toolchain:` in `package.blood`; keep `BLOOD_VERSION` in `.github/workflows/blood.yml` equal). Binary: `~/.blood/bin/blood` (add `~/.blood/bin` to `PATH`); it runs the pinned toolchain from `~/.blood/toolchains/`. On macOS arm64, 0.0.30 needs Apple Clang 17+ (Xcode 16.3+).
+- The package tracks the latest Blood release. Upgrade: install with `install.sh --version X.Y.Z`, then `BLOOD_TOOLCHAIN=local blood pkg update` and `BLOOD_TOOLCHAIN=local blood rewrite --to X.Y.Z` (preview, then `--apply`) using the new toolchain, then fix what `blood check`/`test`/`lint` report. CI's `blood-latest` job (non-blocking, daily) warns when a newer release breaks the package.
 - Run every command from `blood/`: tests read fixtures by relative path (`tests/fixtures/...`).
 - `blood check` type-checks; `blood test` runs all tests (`-k NAME` to filter, `--show-output` for `dbg`); `blood lint` at the end.
 - `blood pkg lock` after changing `deps`.

@@ -57,11 +57,13 @@ The OK/MISS column compares the p50 with the target; p95 is in the notes. Every 
 ### On your Mac, against real history
 
 ```bash
-curl -fsSL https://blood-lang.org/install.sh | sh     # Blood fetches the pinned 0.0.28 on first build
+curl -fsSL https://blood-lang.org/install.sh | sh     # Blood fetches the pinned 0.0.30 on first build
 export PATH="$HOME/.blood/bin:$PATH"
 cd blood && blood build threadhop.server.main --release -o target/threadhop && cd ..
 python3 blood/bench/run_bench.py --home ~
 ```
+
+On Apple Silicon, Blood 0.0.30 needs Apple Clang 17 or newer (Xcode 16.3+ or its Command Line Tools; check with `clang --version`), or upstream Clang 18+ via `BLOOD_CC`. To install the pinned version explicitly instead of the latest, pass `sh -s -- --version 0.0.30`.
 
 Your history is only read. The server builds its index in a fresh temporary cache dir (it is the only thing written, and it is deleted afterwards; `--keep` keeps it, `--cache DIR` uses an empty dir of your choice), so a real `~/.cache/threadhop` is never touched. The script itself only reads that cache, to count sources and sample search terms. A session that is being written during the run can add work to the freshness row.
 

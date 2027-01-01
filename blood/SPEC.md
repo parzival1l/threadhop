@@ -196,7 +196,7 @@ If `find` misses its targets because of the engine's FTS5 limits, replace `event
 
 ## Code layout
 
-The Blood package lives in `blood/` on branch `migration/blood`. The Python app on `main` stays as it is. Blood is pinned to 0.0.28.
+The Blood package lives in `blood/` on branch `migration/blood`. The Python app on `main` stays as it is. Blood is pinned to 0.0.30 and follows the latest Blood release.
 
 ```text
 blood/package.blood
